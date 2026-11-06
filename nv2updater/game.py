@@ -27,7 +27,12 @@ def decode_board(data: bytes) -> list[list[str | int]]:
         return []
     if not data.endswith(b'\n'):
         raise GameError('Leaderboard response has no protocol terminator.')
-    if data.lstrip().startswith((b'<', b'{')):
+    # Scores are binary: even whitespace and '<'/'{' can be valid score
+    # bytes. Only reject markup when the entire response is text, rather
+    # than stripping arbitrary binary bytes and guessing from one character.
+    document = data.lstrip(b' \t\r\n').lower()
+    if (document.startswith((b'<', b'{'))
+            and all(byte >= 0x20 or byte in (9, 10, 13) for byte in data)):
         raise GameError('The leaderboard endpoint returned an error document.')
     entries = []
     offset = 0

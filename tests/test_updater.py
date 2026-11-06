@@ -91,6 +91,13 @@ class ProtocolTests(unittest.TestCase):
                          [['Alpha', 5231], ['Beta', 5231]])
         self.assertEqual(decode_board(b'\n'), [])
 
+    def test_binary_score_bytes_are_not_mistaken_for_markup(self):
+        # The live failing board began 0b 3c da: bytes.lstrip() removed 0b,
+        # leaving '<' and incorrectly identifying an error document.
+        for frames in [0x0b3cda, 0x0b7bda, 0x3c0001, 0x7b0001]:
+            with self.subTest(frames=frames):
+                self.assertEqual(decode_board(encoded([('Synthetic', frames)])), [['Synthetic', frames]])
+
     def test_error_and_truncated_responses_are_not_empty_boards(self):
         for data in [b'<xml><error>bad</error></xml>\n', b'\x00\x00\x20\n', encoded([('Alpha', 4)])[:-1]]:
             with self.subTest(data=data), self.assertRaises(GameError):
