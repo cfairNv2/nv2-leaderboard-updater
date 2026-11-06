@@ -1,0 +1,4 @@
+requests==2.34.2
+boto3==1.43.125
+PyJWT[crypto]==2.15.1
+tzdata==2026.6

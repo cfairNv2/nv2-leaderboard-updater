@@ -1,0 +1,116 @@
+# Private Nv2 data updater
+
+This repository must remain **private**. It is separate from the public GitHub
+Pages site. It runs on GitHub-hosted Linux machines and keeps the full per-level
+baseline in a private Cloudflare R2 Standard-storage bucket. Excel is not used.
+The live-data command refuses to run on a personal computer.
+
+## Operation
+
+- Scheduled at 09:17, 15:17, and 21:17 UTC. The first successful run on each
+  America/Chicago calendar day refreshes all 600 campaign levels and the most
+  recent 1000 actual published ULs. Later starts are catch-up opportunities.
+- Newly published levels missed during an outage or long full scan are also
+  collected, even if more than 1000 were published in that interval.
+- A complete UL scan starts automatically when the calendar month changes.
+  The first run also starts a complete baseline; it never uses Excel or a local
+  raw-data file. Full scans save progress about every 20 minutes, stop before
+  the Actions time limit, and continue on the next scheduled start.
+- To request a 100% refresh: **Actions > Update leaderboard data > Run workflow >
+  mode: full**. If a full scan is underway, this resumes it.
+- `daily` forces a fresh daily pull; `preflight` checks setup without saving
+  game data or publishing anything; `auto` follows normal scheduling rules.
+
+The game server accepts ten-row catalog pages and limits offsets. Discovery
+uses its real publication timestamps and recursively splits date windows when
+an offset limit is reached. It never guesses a future upper ID. A catalog-
+confirmed published level can legitimately have no leaderboard entries.
+
+Older UL scores remain at their previous values between complete scans.
+Monthly scans rebuild the published-level registry, removing unpublished
+levels. The complete private baseline retains low-board-count players so their
+future totals can still be counted accurately.
+
+## Public data rules
+
+Only these existing static files can be published:
+
+- `site/metanet_leaderboards.csv`
+- `site/user_leaderboards.json`
+- `site/user_level_details.json`
+- `site/site_metadata.json`
+
+No scraper code, database, credentials, or full UL boards are published.
+All public UL profiles and their lists require at least 10 total UL boards.
+The existing frontend automatically excludes these omitted profiles from
+rankings and search. Its existing top-1000 rankings and average-place minimum
+continue to apply. Elite means fewer than 10 occupied leaderboard slots;
+Lone Wolf means exactly one occupied slot. Places are row positions 0 through 9;
+scores never determine ties or change the metric calculations.
+
+Updates replace complete level rows. Aggregates are rebuilt from the private
+baseline so a changed level cannot be counted twice. HTTP failures preserve
+prior data and do not turn failures into empty boards. Failed full-scan pages
+are retried from the same cursor. A complete scan must pass a level-count check
+before replacing the active baseline. Site publication preserves the current
+tree and changes only the allowlisted data files. A successful Pages deployment
+is verified before the daily run is recorded as successful.
+
+## Setup
+
+1. In Cloudflare R2 create a **Standard** bucket named `nv2-leaderboard-state`.
+   Keep public access, r2.dev, and custom public domains disabled.
+2. Create an R2 S3 credential with **Object Read & Write**, scoped only to that
+   bucket. Enter credentials directly in this private repository's Actions
+   secrets. Never put them in source or chat.
+3. For publication, the preferred option is a GitHub App installed **only** on
+   `cfairNv2/nv2-metanet-records`, with repository **Contents: Read and write**
+   and **Actions: Read-only**. Disable webhooks. Store its private key as an
+   Actions secret and its App ID as a variable. Short-lived installation tokens
+   are generated and renewed automatically; no personal token renewal is needed.
+4. Alternatively use a fine-grained PAT scoped only to the website repository
+   with the same permissions. Its expiration must be renewed by the owner.
+5. Configure the following Actions secrets and variables, then run `preflight`.
+6. After preflight passes, set `UPDATER_ENABLED=true` and manually run `full`.
+   Future scheduled starts resume the baseline and then maintain it automatically.
+
+### Repository variables
+
+| Name | Value |
+| --- | --- |
+| `R2_ENDPOINT` | R2's S3 API endpoint, e.g. `https://ACCOUNT_ID.r2.cloudflarestorage.com` |
+| `R2_BUCKET` | `nv2-leaderboard-state` |
+| `SITE_APP_ID` | Publishing GitHub App ID (preferred auth) |
+| `MAX_REQUESTS_PER_SECOND` | `8` by default, shared across every worker and endpoint |
+| `UPDATER_ENABLED` | `false` until setup and preflight are complete; `true` enables schedules |
+
+### Repository secrets
+
+| Name | Value |
+| --- | --- |
+| `R2_ACCESS_KEY_ID` | Bucket-scoped S3 access key ID |
+| `R2_SECRET_ACCESS_KEY` | Bucket-scoped S3 secret |
+| `SITE_APP_PRIVATE_KEY` | Publishing App's PEM private key (preferred auth) |
+| `SITE_PUBLISH_TOKEN` | Optional fine-grained PAT instead of App authentication |
+
+## Storage and cost controls
+
+Only database snapshots are stored in R2, not level images or replay files.
+The current manifest retains three previous recovery generations. Unreferenced
+snapshots from these expired generations are removed after a successful manifest
+switch. Actions caches are used for Python packages, not as durable game data.
+No game-data artifacts are uploaded to GitHub Actions.
+
+R2 Standard free allowances cover storage and both operation categories
+together. A game-server HTTP request is not an R2 operation. Measure private
+snapshot sizes and Actions usage after the first cloud scan; free usage depends
+on the account's other projects too. GitHub Actions failure notifications should
+be enabled for the repository owner. Schedule delivery can be delayed, so later
+starts check the last successful date rather than assuming the earlier start ran.
+
+## Development checks
+
+`python -m unittest discover -s tests -v`
+
+Tests use synthetic data and temporary files; they never fetch the game server
+or use a live storage bucket or publishing token.

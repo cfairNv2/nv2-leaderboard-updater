@@ -1,0 +1,51 @@
+name: Update leaderboard data
+on:
+  schedule:
+    # First successful run per Chicago calendar day updates the daily window.
+    # Later runs provide catch-up and continue a monthly/initial full scan.
+    - cron: '17 9,15,21 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'auto = scheduled behavior; full = start/resume a 100% refresh'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - daily
+          - full
+          - preflight
+permissions:
+  contents: read
+concurrency:
+  group: nv2-private-updater
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.event_name == 'workflow_dispatch' || vars.UPDATER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 335
+    env:
+      MODE: ${{ inputs.mode || 'auto' }}
+      UPDATER_REPO_TOKEN: ${{ github.token }}
+      R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      SITE_REPOSITORY: cfairNv2/nv2-metanet-records
+      SITE_APP_ID: ${{ vars.SITE_APP_ID }}
+      SITE_APP_PRIVATE_KEY: ${{ secrets.SITE_APP_PRIVATE_KEY }}
+      SITE_PUBLISH_TOKEN: ${{ secrets.SITE_PUBLISH_TOKEN }}
+      MAX_REQUESTS_PER_SECOND: ${{ vars.MAX_REQUESTS_PER_SECOND || '8' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Refresh private data and publish static outputs
+        run: python -m nv2updater --mode "$MODE" --max-minutes 270
