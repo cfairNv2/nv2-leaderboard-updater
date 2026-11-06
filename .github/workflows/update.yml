@@ -1,9 +1,9 @@
 name: Update leaderboard data
 on:
   schedule:
-    # First successful run per Chicago calendar day updates the daily window.
-    # Later runs provide catch-up and continue a monthly/initial full scan.
-    - cron: '17 9,15,21 * * *'
+    # GitHub applies the IANA zone so this stays 3 a.m. local time year-round.
+    - cron: '0 3 * * *'
+      timezone: 'America/Chicago'
   workflow_dispatch:
     inputs:
       mode:
