@@ -123,13 +123,23 @@ class Game:
     def board(self, level_id: int) -> list[list[str | int]]:
         number = f'{level_id:06d}'
         path = f'{number[0]}/{number[1:3]}/{number[3:6]}.txt'
-        response = self._get('https://nserver.thewayoftheninja.org/highscores/' + path)
-        # Empty and nonexistent UL IDs are valid results during consecutive scans.
-        if response.status_code == 404 and level_id >= 1000:
-            return []
-        if response.status_code != 200:
-            raise GameError(f'Leaderboard request failed: HTTP {response.status_code}, level {level_id}.')
-        return decode_board(response.content)
+        url = 'https://nserver.thewayoftheninja.org/highscores/' + path
+        for attempt in range(4):
+            response = self._get(url)
+            # Empty and nonexistent UL IDs are valid results during consecutive scans.
+            if response.status_code == 404 and level_id >= 1000:
+                return []
+            if response.status_code != 200:
+                raise GameError(f'Leaderboard request failed: HTTP {response.status_code}, level {level_id}.')
+            try:
+                return decode_board(response.content)
+            except GameError:
+                # Some game-server/CDN errors arrive as HTTP 200 HTML or a
+                # truncated body. Never count those as empty boards; retry with
+                # backoff, then leave the ID pending for a later run.
+                if attempt == 3:
+                    raise GameError(f'Leaderboard response stayed invalid after retries, level {level_id}.') from None
+                self._backoff(response, attempt)
 
     def _parallel(self, items, function, *, limit, stop_at=None):
         source = iter(items)

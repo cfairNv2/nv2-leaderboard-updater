@@ -96,6 +96,28 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(GameError):
                 decode_board(data)
 
+    def test_transient_error_document_retries_without_counting_empty(self):
+        game = Game(workers=1)
+        game._get = Mock(side_effect=[Mock(status_code=200, content=b'<html>temporary error</html>\n'),
+                                      Mock(status_code=200, content=encoded([('Alpha', 42)]))])
+        try:
+            with patch('nv2updater.game.time.sleep'):
+                self.assertEqual(game.board(1000), [['Alpha', 42]])
+            self.assertEqual(game._get.call_count, 2)
+            self.assertEqual(game.stats['retries'], 1)
+        finally:
+            game.close()
+
+    def test_persistent_error_document_names_the_pending_level(self):
+        game = Game(workers=1)
+        game._get = Mock(return_value=Mock(status_code=200, content=b'<html>temporary error</html>\n'))
+        try:
+            with patch('nv2updater.game.time.sleep'), self.assertRaisesRegex(GameError, 'level 12345'):
+                game.board(12345)
+            self.assertEqual(game._get.call_count, 4)
+        finally:
+            game.close()
+
 
 
 
