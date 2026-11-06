@@ -30,6 +30,26 @@ def encoded(entries):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_failed_batch_cancels_queued_work_and_workers_can_be_reused(self):
+        class BatchGame(Game):
+            def __init__(self):
+                super().__init__(workers=1)
+                self.called = []
+            def board(self, level_id):
+                self.called.append(level_id)
+                if level_id == 0:
+                    raise GameError('offline')
+                time.sleep(0.01)
+                return [['Synthetic', level_id]]
+        game = BatchGame()
+        try:
+            with self.assertRaises(GameError):
+                game.boards(list(range(10)))
+            self.assertLess(len(game.called), 10)
+            self.assertEqual(game.boards([99])[99], [['Synthetic', 99]])
+        finally:
+            game.close()
+
     def test_actual_protocol_terminator_and_equal_scores(self):
         self.assertEqual(decode_board(encoded([('Alpha', 5231), ('Beta', 5231)])),
                          [['Alpha', 5231], ['Beta', 5231]])

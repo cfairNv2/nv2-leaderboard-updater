@@ -5,7 +5,7 @@ import math
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -110,6 +110,12 @@ class Game:
         self._lock = threading.Lock()
         self._next_request = 0.0
         self._local = threading.local()
+        # Keep worker threads alive across catalog pages so their thread-local
+        # HTTP sessions reuse established connections throughout the scan.
+        self._executor = ThreadPoolExecutor(max_workers=workers)
+
+    def close(self):
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
     def _get(self, url: str, **kwargs) -> requests.Response:
         if not hasattr(self._local, 'session'):
@@ -144,14 +150,16 @@ class Game:
         return decode_board(response.content)
 
     def boards(self, ids: list[int]) -> dict[int, list]:
-        executor = ThreadPoolExecutor(max_workers=self.workers)
-        futures = {executor.submit(self.board, level_id): level_id for level_id in ids}
+        futures = {self._executor.submit(self.board, level_id): level_id for level_id in ids}
         try:
             return {futures[future]: future.result() for future in as_completed(futures)}
-        finally:
+        except BaseException:
             # On an error, queued work is cancelled rather than spending hours
             # issuing further requests during a server outage.
-            executor.shutdown(wait=True, cancel_futures=True)
+            for future in futures:
+                future.cancel()
+            wait(futures)
+            raise
 
     def page(self, start: datetime, end: datetime, offset: int) -> tuple[list[Level], bool]:
         params = {f'search[{key}]': '' for key in (

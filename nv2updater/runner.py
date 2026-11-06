@@ -123,6 +123,7 @@ def run(mode, max_minutes):
         game.board(1)
         game.board(latest[0].id)
         print('Preflight passed: private repository, private storage access, site access, catalog, and leaderboard decoding.')
+        game.close()
         return
 
     now = utc_now()
@@ -138,6 +139,7 @@ def run(mode, max_minutes):
             raise RuntimeError('The initial full baseline must finish before daily-only updates can run.')
     if not daily_due and not full_due and not manifest.get('full'):
         print('The daily update already succeeded; no full refresh is due.')
+        game.close()
         return
     if state.get('last_snapshot_cleanup_month') != month:
         store.cleanup_orphans(manifest)
@@ -222,6 +224,7 @@ def run(mode, max_minutes):
                 active.close()
             if full:
                 full.close()
+            game.close()
 
 
 def main():
