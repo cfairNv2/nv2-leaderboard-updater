@@ -98,7 +98,10 @@ is verified before the daily run is recorded as successful.
 Only database snapshots are stored in R2, not level images or replay files.
 The current manifest retains three previous recovery generations. Unreferenced
 snapshots from these expired generations are removed after a successful manifest
-switch. Actions caches are used for Python packages, not as durable game data.
+switch. A monthly cleanup removes unreferenced uploads older than seven days,
+while preserving every snapshot referenced by the current/recovery manifests.
+An individual compressed snapshot is capped at 512 MiB before upload.
+Actions caches are used for Python packages, not as durable game data.
 No game-data artifacts are uploaded to GitHub Actions.
 
 R2 Standard free allowances cover storage and both operation categories
@@ -114,3 +117,7 @@ starts check the last successful date rather than assuming the earlier start ran
 
 Tests use synthetic data and temporary files; they never fetch the game server
 or use a live storage bucket or publishing token.
+
+The optional `scripts/configure_app_secret.py` setup helper uses
+`setup-requirements.txt`. It encrypts a newly downloaded App key for the private
+repository without displaying it or uploading the local GitHub login credential.

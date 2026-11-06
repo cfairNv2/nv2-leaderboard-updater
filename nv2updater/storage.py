@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -41,6 +42,17 @@ class Storage:
         with gzip.open(compressed, 'rb') as source, destination.open('wb') as target:
             shutil.copyfileobj(source, target)
         compressed.unlink()
+
+    def cleanup_orphans(self, manifest: dict):
+        keep = {item[k]['key'] for item in [manifest, *manifest.get('history', [])]
+                for k in ('active', 'full') if item.get(k)}
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        pages = self.s3.get_paginator('list_objects_v2').paginate(
+            Bucket=self.bucket, Prefix='nv2/snapshots/')
+        for page in pages:
+            for item in page.get('Contents', []):
+                if item['Key'] not in keep and item['LastModified'] < cutoff:
+                    self.s3.delete_object(Bucket=self.bucket, Key=item['Key'])
 
     def _upload(self, path: Path, kind: str, generation: str) -> dict:
         compressed = path.with_suffix('.upload.gz')

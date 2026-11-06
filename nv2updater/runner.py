@@ -137,6 +137,9 @@ def run(mode, max_minutes):
     if not daily_due and not full_due and not manifest.get('full'):
         print('The daily update already succeeded; no full refresh is due.')
         return
+    if state.get('last_snapshot_cleanup_month') != month:
+        store.cleanup_orphans(manifest)
+        state['last_snapshot_cleanup_month'] = month
 
     deadline = time.monotonic() + max_minutes * 60 - 900
     with tempfile.TemporaryDirectory(prefix='nv2-cloud-') as directory:

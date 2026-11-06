@@ -3,7 +3,7 @@ import json
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -173,6 +173,17 @@ class FakeS3:
 
 
 class StorageAndPublicationTests(unittest.TestCase):
+    def test_orphan_cleanup_preserves_active_and_recovery_snapshots(self):
+        old = datetime.now(timezone.utc) - timedelta(days=30)
+        recent = datetime.now(timezone.utc)
+        s3 = Mock()
+        s3.get_paginator.return_value.paginate.return_value = [{'Contents': [
+            {'Key': 'active', 'LastModified': old}, {'Key': 'recovery', 'LastModified': old},
+            {'Key': 'orphan', 'LastModified': old}, {'Key': 'in-flight', 'LastModified': recent}]}]
+        Storage(s3, 'private').cleanup_orphans({'active': {'key': 'active'},
+            'history': [{'full': {'key': 'recovery'}}]})
+        s3.delete_object.assert_called_once_with(Bucket='private', Key='orphan')
+
     def test_snapshot_roundtrip_checksum_and_bounded_retention(self):
         with fixtures() as directory:
             root = Path(directory)
