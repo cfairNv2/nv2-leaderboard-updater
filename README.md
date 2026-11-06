@@ -25,6 +25,9 @@ The live-data command refuses to run on a personal computer.
   The catalog endpoint and publication dates are no longer used.
 - To request a 100% refresh: **Actions > Update leaderboard data > Run workflow >
   mode: full**. If a full scan is underway, this resumes it.
+- The optional `full_upper_bound` workflow input extends that full scan through
+  a supplied ID while preserving completed work. It applies only to that scan;
+  scheduled runs continue to determine their bounds from saved data.
 - `daily` forces a fresh daily pull; `preflight` checks setup without saving
   game data or publishing anything; `auto` follows normal scheduling rules.
 

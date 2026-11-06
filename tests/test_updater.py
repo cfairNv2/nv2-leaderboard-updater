@@ -14,7 +14,7 @@ from nv2updater.export import export_site
 from nv2updater.game import Game, GameError, Level, decode_board
 from nv2updater.publish import FILES, Publisher
 from nv2updater.runner import local_date, run
-from nv2updater.scan import Progress, advance_full, highest_board_id, prepare_full, refresh_daily, validate_full, working_upper_bound
+from nv2updater.scan import Progress, advance_full, extend_full, highest_board_id, prepare_full, refresh_daily, validate_full, working_upper_bound
 from nv2updater.storage import Storage
 
 
@@ -253,6 +253,17 @@ class DatabaseTests(unittest.TestCase):
         self.db.execute("UPDATE levels SET checked_at='synthetic'")
         with self.assertRaisesRegex(RuntimeError, 'missing or unfinished'):
             validate_full(self.db)
+
+    def test_extending_run_preserves_saved_boards_and_adds_pending_ids(self):
+        prepare_full(self.db, 1001)
+        replace_levels(self.db, [Level(1000, '', '', '')], {1000: [['Saved', 42]]}, NOW)
+        extend_full(self.db, 1003)
+        self.assertEqual(get_meta(self.db, 'upper_bound'), 1003)
+        self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels WHERE level_id=1000').fetchone()[0]), [['Saved', 42]])
+        pending = [r[0] for r in self.db.execute("SELECT level_id FROM levels WHERE checked_at='' ORDER BY level_id")]
+        self.assertEqual(pending, [1001, 1002, 1003])
+        extend_full(self.db, 1002)
+        self.assertEqual(get_meta(self.db, 'upper_bound'), 1003)
 
     def test_eta_is_reported_on_tenth_progress_line(self):
         output = io.StringIO()

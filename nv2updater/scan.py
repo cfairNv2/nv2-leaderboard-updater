@@ -110,6 +110,23 @@ def validate_full(db):
         raise RuntimeError('Full scan has missing or unfinished IDs; active data was preserved.')
 
 
+def extend_full(db, upper):
+    """Extend an unfinished scan without clearing any completed boards."""
+    current = get_meta(db, 'upper_bound')
+    if get_meta(db, 'scan_strategy') != STRATEGY or not isinstance(current, int):
+        raise RuntimeError('Only a prepared consecutive scan can be extended.')
+    if not FIRST_UL <= upper <= MAX_ID:
+        raise RuntimeError('Full scan upper bound is outside the six-digit ID range.')
+    if upper <= current:
+        return
+    db.executemany('INSERT OR IGNORE INTO levels VALUES (?, ?, ?, ?, ?, ?)',
+        ((i, '', '', '', '[]', '') for i in range(current + 1, upper + 1)))
+    set_meta(db, 'upper_bound', upper)
+    set_meta(db, 'phase', 'boards')
+    db.commit()
+    print(f'This scan upper bound extended from {current:06d} to {upper:06d}; saved boards preserved.')
+
+
 def advance_full(db, game, deadline, checkpoint, checkpoint_seconds=300):
     if get_meta(db, 'scan_strategy') != STRATEGY:
         raise RuntimeError('Full scan must be prepared for consecutive IDs first.')

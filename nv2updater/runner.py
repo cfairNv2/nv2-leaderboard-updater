@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from .database import connect, get_meta, set_meta
 from .export import export_site
 from .game import Game
-from .scan import advance_full, highest_board_id, prepare_full, refresh_daily, validate_full, working_upper_bound
+from .scan import advance_full, extend_full, highest_board_id, prepare_full, refresh_daily, validate_full, working_upper_bound
 from .publish import Publisher
 from .storage import Storage
 
@@ -35,6 +35,10 @@ def required(name):
 def run(mode, max_minutes):
     if os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('Run this updater in its private GitHub Actions repository. Live data is not stored on your computer.')
+    requested_upper = os.environ.get('FULL_UPPER_BOUND', '').strip()
+    upper_override = int(requested_upper) if requested_upper else None
+    if upper_override is not None and (mode != 'full' or not 1000 <= upper_override <= 999999):
+        raise RuntimeError('An optional upper bound requires full mode and a six-digit user-level ID.')
     import boto3
     from botocore.config import Config
     import requests
@@ -125,7 +129,7 @@ def run(mode, max_minutes):
                 publish()
             if full is None and (full_due or active is None):
                 full = connect(full_path)
-                prepare_full(full, working_upper_bound(active))
+                prepare_full(full, max(working_upper_bound(active), upper_override or 0))
                 set_meta(full, 'started_at', now.isoformat())
                 full.commit()
                 save(full_changed=True)
@@ -133,6 +137,9 @@ def run(mode, max_minutes):
             if full and mode != 'daily':
                 if get_meta(full, 'scan_strategy') is None:
                     prepare_full(full, working_upper_bound(full, active), reuse_existing=True)
+                    save(full_changed=True)
+                if upper_override is not None:
+                    extend_full(full, upper_override)
                     save(full_changed=True)
                 complete = advance_full(full, game, deadline, lambda: save(full_changed=True))
                 save(full_changed=True)

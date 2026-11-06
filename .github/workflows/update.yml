@@ -16,6 +16,11 @@ on:
           - daily
           - full
           - preflight
+      full_upper_bound:
+        description: 'Optional upper ID for this full scan only; leave blank for normal automatic bounds'
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -28,6 +33,7 @@ jobs:
     timeout-minutes: 335
     env:
       MODE: ${{ inputs.mode || 'auto' }}
+      FULL_UPPER_BOUND: ${{ inputs.full_upper_bound }}
       UPDATER_REPO_TOKEN: ${{ github.token }}
       R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
       R2_BUCKET: ${{ vars.R2_BUCKET }}
