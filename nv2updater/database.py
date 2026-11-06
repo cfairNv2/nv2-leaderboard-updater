@@ -15,6 +15,9 @@ def connect(path: Path) -> sqlite3.Connection:
         level_id INTEGER PRIMARY KEY, published TEXT NOT NULL, author TEXT NOT NULL,
         title TEXT NOT NULL, entries TEXT NOT NULL, checked_at TEXT NOT NULL)''')
     db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute('''CREATE TABLE IF NOT EXISTS failures (
+        level_id INTEGER PRIMARY KEY, last_error TEXT NOT NULL,
+        last_attempt_at TEXT NOT NULL, attempts INTEGER NOT NULL)''')
     db.execute("CREATE INDEX IF NOT EXISTS pending_levels ON levels(level_id) WHERE checked_at='' ")
     db.commit()
     return db
@@ -37,6 +40,20 @@ def replace_levels(db, levels: list[Level], boards: dict[int, list], now: dateti
             (level.id, level.published, level.author, level.title,
              json.dumps(boards[level.id], ensure_ascii=False, separators=(',', ':')),
              now.isoformat(timespec='seconds')) for level in levels])
+        db.executemany('DELETE FROM failures WHERE level_id=?', ((level.id,) for level in levels))
+
+
+def record_failure(db, level_id, error, now):
+    stamp = now.isoformat(timespec='seconds')
+    db.execute('INSERT OR IGNORE INTO levels VALUES (?, ?, ?, ?, ?, ?)', (level_id, '', '', '', '[]', ''))
+    # Mark this attempt finished for the full scan, preserving any older board.
+    # The separate failure record ensures it is retried on the next daily pull.
+    db.execute('UPDATE levels SET checked_at=? WHERE level_id=?', (stamp, level_id))
+    db.execute('''INSERT INTO failures VALUES (?, ?, ?, 1)
+        ON CONFLICT(level_id) DO UPDATE SET last_error=excluded.last_error,
+        last_attempt_at=excluded.last_attempt_at, attempts=failures.attempts+1''',
+        (level_id, str(error)[:300], stamp))
+    print(f'Skipping level {level_id:06d} after retries; recorded privately for the next update.', flush=True)
 
 
 def register_levels(db, levels: list[Level]) -> int:

@@ -129,7 +129,7 @@ def run(mode, max_minutes):
                 publish()
             if full is None and (full_due or active is None):
                 full = connect(full_path)
-                prepare_full(full, max(working_upper_bound(active), upper_override or 0))
+                prepare_full(full, max(working_upper_bound(active), upper_override or 0), previous=active)
                 set_meta(full, 'started_at', now.isoformat())
                 full.commit()
                 save(full_changed=True)

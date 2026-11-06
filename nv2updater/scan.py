@@ -5,8 +5,8 @@ import math
 import time
 from datetime import datetime, timezone
 
-from .database import get_meta, replace_levels, set_meta
-from .game import Level
+from .database import get_meta, record_failure, replace_levels, set_meta
+from .game import GameError, Level
 
 
 FIRST_UL = 1000
@@ -62,31 +62,56 @@ def refresh_daily(db, game, now):
         raise RuntimeError('No saved user-level board is available to anchor the daily range.')
     start, end = max(FIRST_UL, highest - 999), min(MAX_ID, highest + 100)
     ids = [*range(1, 601), *range(start, end + 1)]
+    retries = {row[0] for row in db.execute('SELECT level_id FROM failures')}
+    ids += sorted(retries - set(ids))
     print(f'Daily range: {start:06d}-{end:06d}, anchored at highest board ID {highest:06d}; '
           'also refreshing all 600 Metanet boards.')
     values = {}
     progress = Progress('Daily progress', len(ids))
-    for level_id, entries in game.iter_boards(ids):
+    consecutive_failures = 0
+    for level_id, entries in game.iter_boards(ids, allow_errors=True):
+        if level_id <= 600 and not isinstance(entries, GameError) and not entries:
+            entries = GameError('Campaign board was unexpectedly empty.')
         values[level_id] = entries
         progress.advance(level_id)
+        consecutive_failures = consecutive_failures + 1 if isinstance(entries, GameError) else 0
+        if consecutive_failures >= 20:
+            raise GameError('20 consecutive requests failed; preserving data until the game server recovers.')
     if set(values) != set(ids):
         raise RuntimeError('Daily download did not return every requested ID.')
-    if any(not values[level_id] for level_id in range(1, 601)):
-        raise RuntimeError('A campaign board is unexpectedly empty; previous data was preserved.')
-    # Fetch the whole daily batch before replacing any previous scores.
-    levels = [Level(i, '', 'Metanet' if i <= 600 else '', '') for i in ids]
+    failed = {i: result for i, result in values.items() if isinstance(result, GameError)}
+    for level_id in failed:
+        if level_id <= 600:
+            previous = db.execute('SELECT entries FROM levels WHERE level_id=?', (level_id,)).fetchone()
+            if not previous or not json.loads(previous[0]):
+                raise RuntimeError('An initial campaign board is unavailable and has no saved replacement.')
+    # Successful results replace old boards; failed requests retain their cached
+    # boards and are retried daily regardless of the normal recent-ID window.
+    levels = [Level(i, '', 'Metanet' if i <= 600 else '', '') for i in ids if i not in failed]
     replace_levels(db, levels, values, now)
+    for level_id, error in failed.items():
+        record_failure(db, level_id, error, now)
+    db.commit()
     print(f'Daily refresh saved: 600 Metanet boards and {end - start + 1} consecutive user-level IDs; '
+          f'{len(retries)} previously failed IDs retried; {len(failed)} IDs deferred; '
           f'highest ID with a board is now {highest_board_id(db):06d}.')
 
 
-def prepare_full(db, upper, *, reuse_existing=False):
+def prepare_full(db, upper, *, reuse_existing=False, previous=None):
     if get_meta(db, 'scan_strategy') == STRATEGY:
         return
     if not FIRST_UL <= upper <= MAX_ID:
         raise RuntimeError('Full scan upper bound is outside the six-digit ID range.')
     if not reuse_existing and db.execute('SELECT 1 FROM levels WHERE level_id>=1000 LIMIT 1').fetchone():
         raise RuntimeError('A normal full scan must start with a fresh database.')
+    if previous is not None:
+        cursor = previous.execute('SELECT * FROM levels WHERE level_id BETWEEN 1000 AND ?', (upper,))
+        while rows := cursor.fetchmany(10000):
+            db.executemany('INSERT INTO levels VALUES (?, ?, ?, ?, ?, ?)',
+                           (tuple(row[:5]) + ('',) for row in rows))
+        # Retain campaign boards as fallbacks for the daily pull at completion.
+        db.executemany('INSERT OR IGNORE INTO levels VALUES (?, ?, ?, ?, ?, ?)',
+                       previous.execute('SELECT * FROM levels WHERE level_id BETWEEN 1 AND 600'))
     # For the one-time migration, INSERT OR IGNORE preserves checked boards from
     # this in-progress scan. New monthly scans always use a new empty database.
     for start in range(FIRST_UL, upper + 1, 10000):
@@ -136,22 +161,33 @@ def advance_full(db, game, deadline, checkpoint, checkpoint_seconds=300):
     print(f'Full scan: 001000-{upper:06d}; {total - pending} checked IDs saved, {pending} pending.')
     progress = Progress('Full progress', total, total - pending)
     last_checkpoint = time.monotonic()
+    consecutive_failures = 0
     while time.monotonic() < deadline:
         ids = [row[0] for row in db.execute("SELECT level_id FROM levels WHERE level_id BETWEEN 1000 AND ? AND checked_at='' ORDER BY level_id LIMIT 1000", (upper,))]
         if not ids:
             validate_full(db)
             set_meta(db, 'phase', 'complete')
             db.commit()
+            failed = db.execute('SELECT COUNT(*) FROM failures').fetchone()[0]
+            print(f'Full scan finished; {failed} failed IDs recorded for the next daily update.')
             return True
         batch_count = 0
-        for level_id, entries in game.iter_boards(ids, stop_at=deadline):
+        for level_id, entries in game.iter_boards(ids, stop_at=deadline, allow_errors=True):
             if level_id not in ids:
                 raise RuntimeError('Downloader returned an unexpected level ID.')
-            db.execute('UPDATE levels SET entries=?, checked_at=? WHERE level_id=?',
-                (json.dumps(entries, ensure_ascii=False, separators=(',', ':')),
-                 utc_now().isoformat(timespec='seconds'), level_id))
+            if isinstance(entries, GameError):
+                record_failure(db, level_id, entries, utc_now())
+                consecutive_failures += 1
+            else:
+                db.execute('UPDATE levels SET entries=?, checked_at=? WHERE level_id=?',
+                    (json.dumps(entries, ensure_ascii=False, separators=(',', ':')),
+                     utc_now().isoformat(timespec='seconds'), level_id))
+                db.execute('DELETE FROM failures WHERE level_id=?', (level_id,))
+                consecutive_failures = 0
             batch_count += 1
             progress.advance(level_id)
+            if consecutive_failures >= 20:
+                raise GameError('20 consecutive requests failed; scan saved until the game server recovers.')
             if progress.fetched % 100 == 0:
                 db.commit()
             if time.monotonic() - last_checkpoint >= checkpoint_seconds:

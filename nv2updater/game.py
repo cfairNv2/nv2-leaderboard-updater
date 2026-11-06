@@ -141,7 +141,7 @@ class Game:
             except GameError:
                 # Some game-server/CDN errors arrive as HTTP 200 HTML or a
                 # truncated body. Never count those as empty boards; retry with
-                # backoff, then leave the ID pending for a later run.
+                # backoff, then let the caller record the failed ID.
                 if attempt == 3:
                     raise GameError(f'Leaderboard response stayed invalid after retries, level {level_id}.') from None
                 self._backoff(response, attempt)
@@ -172,8 +172,15 @@ class Game:
                 future.cancel()
             wait(futures)
 
-    def iter_boards(self, ids, *, stop_at=None):
-        yield from self._parallel(ids, self.board, limit=self.workers, stop_at=stop_at)
+    def iter_boards(self, ids, *, stop_at=None, allow_errors=False):
+        def fetch(level_id):
+            try:
+                return self.board(level_id)
+            except GameError as error:
+                if allow_errors:
+                    return error
+                raise
+        yield from self._parallel(ids, fetch, limit=self.workers, stop_at=stop_at)
 
     def boards(self, ids: list[int]) -> dict[int, list]:
         return dict(self.iter_boards(ids))

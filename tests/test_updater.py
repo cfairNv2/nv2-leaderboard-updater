@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from nv2updater.database import connect, get_meta, register_levels, replace_levels, set_meta
+from nv2updater.database import connect, get_meta, record_failure, register_levels, replace_levels, set_meta
 from nv2updater.export import export_site
 from nv2updater.game import Game, GameError, Level, decode_board
 from nv2updater.publish import FILES, Publisher
@@ -33,6 +33,19 @@ def encoded(entries):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_tolerant_download_continues_after_an_individual_error(self):
+        game = Game(workers=2)
+        def fetch(level_id):
+            if level_id == 1000:
+                raise GameError('unavailable')
+            return [['Synthetic', 42]]
+        game.board = fetch
+        try:
+            results = dict(game.iter_boards([1000, 1001], allow_errors=True))
+            self.assertIsInstance(results[1000], GameError)
+            self.assertEqual(results[1001], [['Synthetic', 42]])
+        finally:
+            game.close()
     def test_fifty_downloads_can_run_at_once(self):
         barrier = threading.Barrier(50, timeout=5)
         class ParallelGame(Game):
@@ -293,6 +306,39 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(pending, [1001, 1002, 1003])
         extend_full(self.db, 1002)
         self.assertEqual(get_meta(self.db, 'upper_bound'), 1003)
+
+    def test_full_scan_skips_failed_id_and_retains_older_board(self):
+        replace_levels(self.db, [Level(1000, '', '', '')], {1000: [['Old', 42]]}, NOW)
+        candidate = connect(self.root / 'candidate.sqlite')
+        game = Mock()
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter(
+            (i, GameError('unavailable') if i == 1000 else [['New', 50]]) for i in ids)
+        try:
+            prepare_full(candidate, 1002, previous=self.db)
+            self.assertTrue(advance_full(candidate, game, time.monotonic() + 10, Mock()))
+            self.assertEqual(game.iter_boards.call_args.args[0], [1000, 1001, 1002])
+            self.assertEqual(json.loads(candidate.execute('SELECT entries FROM levels WHERE level_id=1000').fetchone()[0]), [['Old', 42]])
+            self.assertEqual(candidate.execute('SELECT level_id FROM failures').fetchall(), [(1000,)])
+            validate_full(candidate)
+        finally:
+            candidate.close()
+
+    def test_daily_retries_old_failed_id_and_clears_record_on_success(self):
+        self.campaign()
+        replace_levels(self.db, [Level(i, '', '', '') for i in [1000, 3000]],
+                       {1000: [['Old', 42]], 3000: [['Highest', 50]]}, NOW)
+        record_failure(self.db, 1000, GameError('unavailable'), NOW)
+        game = Mock()
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter(
+            (i, GameError('unavailable') if i == 1000 else [['Synthetic', 60]]) for i in ids)
+        refresh_daily(self.db, game, NOW)
+        self.assertIn(1000, game.iter_boards.call_args.args[0])
+        self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels WHERE level_id=1000').fetchone()[0]), [['Old', 42]])
+        self.assertEqual(self.db.execute('SELECT attempts FROM failures WHERE level_id=1000').fetchone()[0], 2)
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter((i, [['Recovered', 70]]) for i in ids)
+        refresh_daily(self.db, game, NOW)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM failures').fetchone()[0], 0)
+        self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels WHERE level_id=1000').fetchone()[0]), [['Recovered', 70]])
 
     def test_eta_is_reported_on_tenth_progress_line(self):
         output = io.StringIO()

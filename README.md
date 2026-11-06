@@ -13,6 +13,7 @@ The live-data command refuses to run on a personal computer.
   **H-999 through H+100, inclusive**, clamped to the six-digit user ID range.
   This is 1000 recent IDs and the next 100. Every ID is fetched again, including
   previous empty/404 results. The next day's H is determined from saved boards.
+  IDs that failed on an earlier update are retried too, regardless of their age.
 - A monthly full scan queries **every ID from 001000 through the current working
   upper bound**, including gaps, unpublished IDs, and previously empty boards.
   Each new monthly/manual full scan starts a fresh database. HTTP 404 for a UL
@@ -38,6 +39,14 @@ all workers before retrying. Every 1000 checked IDs produces a progress line.
 Every tenth progress line includes an estimated time remaining based on this
 run's measured throughput and pending ID count. It is a scan-time estimate;
 final aggregation and website deployment take additional time.
+
+An individual failed request is skipped after retries, logged in the private
+database, and retried on the next daily update. Any older cached board is kept;
+without an older board, that ID contributes no player stats until it recovers.
+New full scans still query every ID, using older boards only as fallbacks when
+a fresh request fails. Checked-ID progress includes these recorded attempts.
+Twenty consecutive failures stop a run as a likely server outage, preserving
+its checkpoint instead of continuing to send failing requests across the range.
 
 Older UL scores remain at their previous values between complete scans.
 The complete private baseline retains low-board-count players so their future
