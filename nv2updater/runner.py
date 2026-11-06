@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .database import connect, full_windows, get_meta, replace_levels, set_meta
+from .database import connect, full_windows, get_meta, register_levels, replace_levels, set_meta
 from .export import export_site
 from .game import Game, Level, OffsetLimit, split_window
 from .publish import Publisher
@@ -46,40 +46,115 @@ def refresh_daily(db, game, now, since=None):
     print(f'Daily refresh: 600 Metanet levels and {len(targets)} published user levels.')
 
 
-def advance_full(db, game, deadline, checkpoint):
+def advance_full(db, game, deadline, checkpoint, checkpoint_seconds=300):
     windows = get_meta(db, 'windows')
+    if not isinstance(windows, list):
+        raise RuntimeError('Full scan has no saved catalog cursor.')
     last_checkpoint = time.monotonic()
-    count = db.execute('SELECT COUNT(*) FROM levels').fetchone()[0]
+    count = db.execute('SELECT COUNT(*) FROM levels WHERE level_id>=1000').fetchone()[0]
     next_progress = ((count // 1000) + 1) * 1000
+
+    def save_if_due(force=False):
+        nonlocal last_checkpoint
+        if force or time.monotonic() - last_checkpoint >= checkpoint_seconds:
+            db.commit()
+            checkpoint()
+            last_checkpoint = time.monotonic()
+
+    # Discover IDs separately so ten-row catalog pages cannot starve the board
+    # workers. Old checkpoints already contain checked rows; keep those intact.
     while windows and time.monotonic() < deadline:
         start, end, offset = windows[0]
         a, b = datetime.fromisoformat(start), datetime.fromisoformat(end)
-        try:
-            page, more = game.page(a, b, offset)
-        except OffsetLimit:
-            left_start, left_end, right_start, right_end = split_window(a, b)
-            windows[:1] = [[left_start.isoformat(sep=' '), left_end.isoformat(sep=' '), 0],
-                           [right_start.isoformat(sep=' '), right_end.isoformat(sep=' '), 0]]
-        else:
-            fresh = list({level.id: level for level in page if not db.execute(
-                'SELECT 1 FROM levels WHERE level_id=?', (level.id,)).fetchone()}.values())
-            if fresh:
-                values = game.boards([level.id for level in fresh])
-                replace_levels(db, fresh, values, utc_now())
-                count += len(fresh)
+        width = 1 if offset == 0 else game.catalog_workers
+        offsets = [offset + i * game.PAGE_SIZE for i in range(width)]
+        results = game.pages(a, b, offsets)
+        # Network completions can be out of order; advance only a contiguous
+        # prefix. A speculative error beyond the actual last page is irrelevant.
+        for position in offsets:
+            result = results[position]
+            if isinstance(result, OffsetLimit):
+                left_start, left_end, right_start, right_end = split_window(a, b)
+                windows[:1] = [[left_start.isoformat(sep=' '), left_end.isoformat(sep=' '), 0],
+                               [right_start.isoformat(sep=' '), right_end.isoformat(sep=' '), 0]]
+                break
+            page, more = result
+            count += register_levels(db, page)
             if more:
-                windows[0][2] += game.PAGE_SIZE
+                windows[0][2] = position + game.PAGE_SIZE
             else:
                 windows.pop(0)
+                break
         set_meta(db, 'windows', windows)
         db.commit()
         if count >= next_progress:
-            print(f'Full refresh: {count} published levels saved; {len(windows)} date windows remaining.')
+            print(f'Catalog progress: {count} published levels registered; {len(windows)} date windows remaining.')
             next_progress = ((count // 1000) + 1) * 1000
-        if time.monotonic() - last_checkpoint >= 1200:
-            checkpoint()
-            last_checkpoint = time.monotonic()
-    return not windows
+        save_if_due()
+    if windows:
+        return False
+    if get_meta(db, 'phase') not in ('boards', 'complete'):
+        set_meta(db, 'phase', 'boards')
+        save_if_due(force=True)
+    pending_sql = "SELECT level_id FROM levels WHERE level_id>=1000 AND checked_at='' ORDER BY level_id LIMIT 1000"
+    pending = db.execute("SELECT COUNT(*) FROM levels WHERE level_id>=1000 AND checked_at='' ").fetchone()[0]
+    completed = count - pending
+    print(f'Catalog complete: {count} published levels; {completed} boards already saved, {pending} pending.')
+    started, fetched = time.monotonic(), 0
+    next_progress = ((completed // 1000) + 1) * 1000
+    while time.monotonic() < deadline:
+        ids = [row[0] for row in db.execute(pending_sql)]
+        if not ids:
+            set_meta(db, 'phase', 'complete')
+            db.commit()
+            return True
+        batch_count = 0
+        for level_id, entries in game.iter_boards(ids, stop_at=deadline):
+            db.execute('UPDATE levels SET entries=?, checked_at=? WHERE level_id=?',
+                (json.dumps(entries, ensure_ascii=False, separators=(',', ':')),
+                 utc_now().isoformat(timespec='seconds'), level_id))
+            completed += 1
+            fetched += 1
+            batch_count += 1
+            if fetched % 100 == 0:
+                db.commit()
+            if completed >= next_progress:
+                rate = fetched / max(time.monotonic() - started, 0.001)
+                print(f'Board progress: {completed}/{count} saved; {rate:.1f} levels/second this run.')
+                next_progress = ((completed // 1000) + 1) * 1000
+            save_if_due()
+        db.commit()
+        if not batch_count:
+            return False
+    return False
+
+
+def benchmark_network(game, now, sample_size=240):
+    """Measure real cloud throughput without changing private or public data."""
+    levels = game.recent(now, count=sample_size)
+    if len(levels) != sample_size:
+        raise RuntimeError('Benchmark discovery did not return enough published levels.')
+    ids = [level.id for level in levels]
+    baseline = Game(requests_per_second=8, workers=8, catalog_workers=8)
+    try:
+        start = time.monotonic()
+        for offset in range(0, len(ids), 10):
+            baseline.boards(ids[offset:offset + 10])
+        baseline_seconds = time.monotonic() - start
+    finally:
+        baseline.close()
+    before = dict(game.stats)
+    start = time.monotonic()
+    game.boards(ids)
+    parallel_seconds = time.monotonic() - start
+    print('BENCHMARK_RESULT ' + json.dumps({
+        'sampleLevels': len(ids), 'baselineSeconds': round(baseline_seconds, 2),
+        'parallelSeconds': round(parallel_seconds, 2),
+        'speedup': round(baseline_seconds / parallel_seconds, 2),
+        'parallelLevelsPerSecond': round(len(ids) / parallel_seconds, 2),
+        'workers': game.workers, 'requestCap': round(1 / game.interval),
+        'parallelRetries': game.stats['retries'] - before['retries'],
+        'parallelRateLimits': game.stats['rateLimits'] - before['rateLimits']}))
 
 
 def required(name):
@@ -115,7 +190,17 @@ def run(mode, max_minutes):
     publisher = Publisher(required('SITE_REPOSITORY'), os.environ.get('SITE_PUBLISH_TOKEN', ''),
                           app_id=os.environ.get('SITE_APP_ID', ''), private_key=os.environ.get('SITE_APP_PRIVATE_KEY', ''))
     publisher.preflight()
-    game = Game(float(os.environ.get('MAX_REQUESTS_PER_SECOND', '8')))
+    game = Game(float(os.environ.get('MAX_REQUESTS_PER_SECOND', '50')),
+                workers=int(os.environ.get('NETWORK_WORKERS', '50')),
+                catalog_workers=int(os.environ.get('CATALOG_WORKERS', '20')))
+    print(f'Network settings: {game.workers} leaderboard workers, {game.catalog_workers} catalog workers, '
+          f'{1 / game.interval:g} requests/second shared cap.')
+    if mode == 'benchmark':
+        try:
+            benchmark_network(game, utc_now())
+        finally:
+            game.close()
+        return
     if mode == 'preflight':
         latest = game.recent(utc_now(), count=10)
         if not latest:
@@ -213,9 +298,8 @@ def run(mode, max_minutes):
                 save(active_changed=True, clear_full=True)
                 publish()
         except Exception:
-            # Successful full-scan pages survive an unrelated HTTP/publication
-            # failure. The current page's cursor advances only after all boards
-            # on that page were fetched and committed.
+            # Catalog progress and successfully decoded boards survive unrelated
+            # failures. Pending markers ensure unfinished boards are retried.
             if full:
                 save(full_changed=True)
             raise
@@ -229,7 +313,7 @@ def run(mode, max_minutes):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mode', choices=['auto', 'daily', 'full', 'preflight'], default='auto')
+    parser.add_argument('--mode', choices=['auto', 'daily', 'full', 'preflight', 'benchmark'], default='auto')
     parser.add_argument('--max-minutes', type=int, default=270)
     args = parser.parse_args()
     if not 20 <= args.max_minutes <= 300:

@@ -15,6 +15,7 @@ def connect(path: Path) -> sqlite3.Connection:
         level_id INTEGER PRIMARY KEY, published TEXT NOT NULL, author TEXT NOT NULL,
         title TEXT NOT NULL, entries TEXT NOT NULL, checked_at TEXT NOT NULL)''')
     db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute("CREATE INDEX IF NOT EXISTS pending_levels ON levels(level_id) WHERE checked_at='' ")
     db.commit()
     return db
 
@@ -36,6 +37,14 @@ def replace_levels(db, levels: list[Level], boards: dict[int, list], now: dateti
             (level.id, level.published, level.author, level.title,
              json.dumps(boards[level.id], ensure_ascii=False, separators=(',', ':')),
              now.isoformat(timespec='seconds')) for level in levels])
+
+
+def register_levels(db, levels: list[Level]) -> int:
+    """Record confirmed published IDs without fetching or clearing their boards."""
+    rows = {level.id: level for level in levels}
+    cursor = db.executemany('INSERT OR IGNORE INTO levels VALUES (?, ?, ?, ?, ?, ?)',
+        [(level.id, level.published, level.author, level.title, '[]', '') for level in rows.values()])
+    return cursor.rowcount
 
 
 def full_windows(now: datetime) -> list[list]:

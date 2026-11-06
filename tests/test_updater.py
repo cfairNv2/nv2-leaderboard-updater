@@ -1,13 +1,14 @@
 import io
 import json
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from nv2updater.database import connect, get_meta, replace_levels, set_meta
+from nv2updater.database import connect, get_meta, register_levels, replace_levels, set_meta
 from nv2updater.export import export_site
 from nv2updater.game import Game, GameError, Level, OffsetLimit, decode_board, parse_catalog
 from nv2updater.publish import FILES, Publisher
@@ -30,6 +31,49 @@ def encoded(entries):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_fifty_downloads_can_run_at_once(self):
+        barrier = threading.Barrier(50, timeout=5)
+        class ParallelGame(Game):
+            def board(self, level_id):
+                barrier.wait()
+                return [['Synthetic', level_id]]
+        game = ParallelGame()
+        try:
+            self.assertEqual(len(game.boards(list(range(50)))), 50)
+        finally:
+            game.close()
+
+    def test_deadline_leaves_unstarted_downloads_for_later(self):
+        game = Game()
+        game.board = Mock()
+        try:
+            self.assertEqual(list(game.iter_boards(range(1000), stop_at=time.monotonic() - 1)), [])
+            game.board.assert_not_called()
+        finally:
+            game.close()
+
+    def test_catalog_end_precedes_speculative_offset_error(self):
+        game = Game(catalog_workers=2)
+        level = Level(1000, NOW.isoformat(), 'M', '')
+        game.pages = Mock(side_effect=[{0: ([level], True)},
+            {20: OffsetLimit(), 10: ([], False)}])
+        try:
+            self.assertEqual(list(game.window(NOW, NOW + timedelta(days=1))), [1000])
+            self.assertEqual(game.pages.call_args.args[2], [10, 20])
+        finally:
+            game.close()
+
+    def test_rate_limit_pauses_all_workers_and_honors_retry_after(self):
+        game = Game()
+        try:
+            with patch('nv2updater.game.time.monotonic', return_value=100):
+                game._backoff(Mock(status_code=429, headers={'Retry-After': '12'}), 0)
+            self.assertEqual(game._cooldown_until, 112)
+            self.assertEqual(game.stats['rateLimits'], 1)
+            self.assertEqual(game.stats['retries'], 1)
+        finally:
+            game.close()
+
     def test_failed_batch_cancels_queued_work_and_workers_can_be_reused(self):
         class BatchGame(Game):
             def __init__(self):
@@ -78,8 +122,12 @@ class ProtocolTests(unittest.TestCase):
                 if end - start > timedelta(seconds=4):
                     raise OffsetLimit()
                 return [Level(1000 + start.second, start.isoformat(), 'Maker', '')], False
-        rows = Catalog().window(NOW, NOW + timedelta(seconds=8))
-        self.assertEqual(set(rows), {1000, 1004})
+        game = Catalog()
+        try:
+            rows = game.window(NOW, NOW + timedelta(seconds=8))
+            self.assertEqual(set(rows), {1000, 1004})
+        finally:
+            game.close()
 
     def test_recent_uses_publication_order_not_consecutive_ids(self):
         class Catalog(Game):
@@ -168,13 +216,13 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             export_site(self.db, self.root / 'output', NOW)
 
-    def test_full_scan_does_not_advance_failed_page(self):
+    def test_full_scan_does_not_advance_failed_catalog_batch(self):
         windows = [[NOW.isoformat(sep=' '), (NOW + timedelta(days=1)).isoformat(sep=' '), 0]]
         set_meta(self.db, 'windows', windows)
         self.db.commit()
         game = Mock()
-        game.page.return_value = ([Level(1000, NOW.isoformat(), 'M', '')], False)
-        game.boards.side_effect = GameError('offline')
+        game.PAGE_SIZE = 10
+        game.pages.side_effect = GameError('offline')
         with self.assertRaises(GameError):
             advance_full(self.db, game, time.monotonic() + 10, Mock())
         self.assertEqual(get_meta(self.db, 'windows'), windows)
@@ -185,13 +233,59 @@ class DatabaseTests(unittest.TestCase):
         self.db.commit()
         game = Mock()
         game.PAGE_SIZE = 10
+        game.catalog_workers = 2
         level = Level(1000, NOW.isoformat(), 'M', '')
-        game.page.return_value = ([level, level], False)
-        game.boards.return_value = {1000: [['Alpha', 100]]}
+        game.pages.return_value = {10: ([level, level], False), 20: OffsetLimit()}
+        game.iter_boards.return_value = iter([(1000, [['Alpha', 100]])])
         self.assertTrue(advance_full(self.db, game, time.monotonic() + 10, Mock()))
-        self.assertEqual(game.page.call_args.args[2], 10)
+        self.assertEqual(game.pages.call_args.args[2], [10, 20])
         self.assertEqual(get_meta(self.db, 'windows'), [])
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM levels').fetchone()[0], 1)
+
+    def test_download_failure_keeps_successes_and_resumes_only_pending(self):
+        set_meta(self.db, 'windows', [])
+        levels = [Level(i, NOW.isoformat(), 'M', '') for i in range(1000, 1003)]
+        register_levels(self.db, levels)
+        # An empty but successfully fetched board must not be confused with a
+        # catalog ID whose board has not been downloaded yet.
+        def partial(ids, **kwargs):
+            yield 1000, []
+            raise GameError('offline')
+        game = Mock()
+        game.iter_boards.side_effect = partial
+        with self.assertRaises(GameError):
+            advance_full(self.db, game, time.monotonic() + 10, Mock())
+        self.db.commit()
+        self.assertTrue(self.db.execute('SELECT checked_at FROM levels WHERE level_id=1000').fetchone()[0])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM levels WHERE checked_at='' ").fetchone()[0], 2)
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter((i, [['Alpha', 100]]) for i in ids)
+        self.assertTrue(advance_full(self.db, game, time.monotonic() + 10, Mock()))
+        self.assertEqual(game.iter_boards.call_args.args[0], [1001, 1002])
+        self.assertEqual(get_meta(self.db, 'phase'), 'complete')
+
+    def test_old_checkpoint_boards_survive_registration(self):
+        level = Level(1000, NOW.isoformat(), 'M', '')
+        replace_levels(self.db, [level], {1000: [['Original', 42]]}, NOW)
+        self.assertEqual(register_levels(self.db, [level, level]), 0)
+        self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels').fetchone()[0]), [['Original', 42]])
+        set_meta(self.db, 'windows', [])
+        game = Mock()
+        self.assertTrue(advance_full(self.db, game, time.monotonic() + 10, Mock()))
+        game.iter_boards.assert_not_called()
+
+    def test_expired_deadline_preserves_pending_status(self):
+        set_meta(self.db, 'windows', [])
+        register_levels(self.db, [Level(1000, NOW.isoformat(), 'M', '')])
+        game = Mock()
+        self.assertFalse(advance_full(self.db, game, time.monotonic() - 1, Mock()))
+        self.assertNotEqual(get_meta(self.db, 'phase'), 'complete')
+        game.iter_boards.assert_not_called()
+
+    def test_pending_registry_rows_cannot_be_published(self):
+        self.campaign()
+        register_levels(self.db, [Level(1000, NOW.isoformat(), 'M', '')])
+        with self.assertRaisesRegex(RuntimeError, 'unfetched'):
+            export_site(self.db, self.root / 'output', NOW)
 
 
 class FakeS3:

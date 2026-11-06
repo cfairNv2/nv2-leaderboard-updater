@@ -5,7 +5,7 @@ import math
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -102,13 +102,18 @@ def split_window(start: datetime, end: datetime) -> tuple[datetime, datetime, da
 class Game:
     PAGE_SIZE = 10  # Larger page sizes are rejected by the live server.
 
-    def __init__(self, requests_per_second: float = 8, workers: int = 8):
-        if not math.isfinite(requests_per_second) or not 1 <= requests_per_second <= 20:
-            raise ValueError('The request rate must be between 1 and 20 per second.')
+    def __init__(self, requests_per_second: float = 50, workers: int = 50, catalog_workers: int = 20):
+        if not math.isfinite(requests_per_second) or not 1 <= requests_per_second <= 100:
+            raise ValueError('The request rate must be between 1 and 100 per second.')
+        if not 1 <= workers <= 64 or not 1 <= catalog_workers <= 64:
+            raise ValueError('Worker counts must be between 1 and 64.')
         self.interval = 1 / requests_per_second
         self.workers = workers
+        self.catalog_workers = min(catalog_workers, workers)
         self._lock = threading.Lock()
         self._next_request = 0.0
+        self._cooldown_until = 0.0
+        self.stats = {'requests': 0, 'retries': 0, 'rateLimits': 0}
         self._local = threading.local()
         # Keep worker threads alive across catalog pages so their thread-local
         # HTTP sessions reuse established connections throughout the scan.
@@ -117,16 +122,44 @@ class Game:
     def close(self):
         self._executor.shutdown(wait=True, cancel_futures=True)
 
+    def _acquire(self):
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                ready = max(self._next_request, self._cooldown_until)
+                if now >= ready:
+                    self._next_request = now + self.interval
+                    self.stats['requests'] += 1
+                    return
+            time.sleep(min(ready - now, 0.1))
+
+    def _backoff(self, response, attempt):
+        delay = 2 ** attempt
+        if response is not None and response.status_code in (429, 503):
+            try:
+                requested = float(response.headers.get('Retry-After', delay))
+                if math.isfinite(requested):
+                    delay = max(delay, requested)
+            except ValueError:
+                pass
+            if delay > 120:
+                raise GameError('The game server requested a prolonged pause; the scan will resume on a later run.')
+            with self._lock:
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+                self.stats['rateLimits'] += response.status_code == 429
+            print(f'Game server requested backoff: HTTP {response.status_code}, waiting {delay:g}s.')
+        else:
+            time.sleep(delay)
+        with self._lock:
+            self.stats['retries'] += 1
+
     def _get(self, url: str, **kwargs) -> requests.Response:
         if not hasattr(self._local, 'session'):
             self._local.session = requests.Session()
             self._local.session.headers.update({'User-Agent': 'Nv2LeaderboardUpdater/1.0', 'Cache-Control': 'no-cache'})
         for attempt in range(4):
-            with self._lock:
-                now = time.monotonic()
-                scheduled = max(now, self._next_request)
-                self._next_request = scheduled + self.interval
-            time.sleep(max(0, scheduled - now))
+            self._acquire()
+            response = None
             try:
                 response = self._local.session.get(url, timeout=(5, 30), **kwargs)
                 if response.status_code != 429 and response.status_code < 500:
@@ -135,7 +168,7 @@ class Game:
                 if attempt == 3:
                     raise GameError('Game-server connection failed after retries.') from None
             if attempt < 3:
-                time.sleep(2 ** attempt)
+                self._backoff(response, attempt)
         raise GameError('Game server is unavailable after retries.')
 
     def board(self, level_id: int) -> list[list[str | int]]:
@@ -149,17 +182,37 @@ class Game:
             raise GameError(f'Leaderboard request failed: HTTP {response.status_code}, level {level_id}.')
         return decode_board(response.content)
 
-    def boards(self, ids: list[int]) -> dict[int, list]:
-        futures = {self._executor.submit(self.board, level_id): level_id for level_id in ids}
+    def _parallel(self, items, function, *, limit, stop_at=None):
+        source = iter(items)
+        futures = {}
+
+        def fill():
+            while len(futures) < limit and (stop_at is None or time.monotonic() < stop_at):
+                try:
+                    item = next(source)
+                except StopIteration:
+                    break
+                futures[self._executor.submit(function, item)] = item
+
         try:
-            return {futures[future]: future.result() for future in as_completed(futures)}
-        except BaseException:
-            # On an error, queued work is cancelled rather than spending hours
-            # issuing further requests during a server outage.
+            fill()
+            while futures:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    item = futures.pop(future)
+                    value = future.result()
+                    fill()  # Replace completed work immediately, as in Scrape3.
+                    yield item, value
+        finally:
             for future in futures:
                 future.cancel()
             wait(futures)
-            raise
+
+    def iter_boards(self, ids, *, stop_at=None):
+        yield from self._parallel(ids, self.board, limit=self.workers, stop_at=stop_at)
+
+    def boards(self, ids: list[int]) -> dict[int, list]:
+        return dict(self.iter_boards(ids))
 
     def page(self, start: datetime, end: datetime, offset: int) -> tuple[list[Level], bool]:
         params = {f'search[{key}]': '' for key in (
@@ -173,21 +226,33 @@ class Game:
             raise GameError(f'Catalog request failed: HTTP {response.status_code}.')
         return parse_catalog(response.text)
 
+    def pages(self, start, end, offsets):
+        def fetch(offset):
+            try:
+                return self.page(start, end, offset)
+            except OffsetLimit as error:
+                return error
+        return dict(self._parallel(offsets, fetch, limit=self.catalog_workers))
+
     def window(self, start: datetime, end: datetime) -> dict[int, Level]:
         rows = {}
         offset = 0
         while True:
-            try:
-                page, more = self.page(start, end, offset)
-            except OffsetLimit:
-                a, b, c, d = split_window(start, end)
-                rows.update(self.window(a, b))
-                rows.update(self.window(c, d))
-                return rows
-            rows.update((level.id, level) for level in page)
-            if not more:
-                return rows
-            offset += self.PAGE_SIZE
+            count = 1 if offset == 0 else self.catalog_workers
+            offsets = [offset + i * self.PAGE_SIZE for i in range(count)]
+            results = self.pages(start, end, offsets)
+            for position in offsets:
+                result = results[position]
+                if isinstance(result, OffsetLimit):
+                    a, b, c, d = split_window(start, end)
+                    rows.update(self.window(a, b))
+                    rows.update(self.window(c, d))
+                    return rows
+                page, more = result
+                rows.update((level.id, level) for level in page)
+                if not more:
+                    return rows
+            offset += len(offsets) * self.PAGE_SIZE
 
     def recent(self, now: datetime, count: int = 1000) -> list[Level]:
         end = now.replace(microsecond=0) + timedelta(days=1)

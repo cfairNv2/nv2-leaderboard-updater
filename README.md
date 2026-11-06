@@ -14,12 +14,24 @@ The live-data command refuses to run on a personal computer.
   collected, even if more than 1000 were published in that interval.
 - A complete UL scan starts automatically when the calendar month changes.
   The first run also starts a complete baseline; it never uses Excel or a local
-  raw-data file. Full scans save progress about every 20 minutes, stop before
+  raw-data file. Full scans save progress about every 5 minutes, stop before
   the Actions time limit, and continue on the next scheduled start.
 - To request a 100% refresh: **Actions > Update leaderboard data > Run workflow >
   mode: full**. If a full scan is underway, this resumes it.
 - `daily` forces a fresh daily pull; `preflight` checks setup without saving
   game data or publishing anything; `auto` follows normal scheduling rules.
+- `benchmark` compares the former eight-worker/ten-level batches with the
+  parallel downloader on 240 real published levels. It prints timings only;
+  it does not change stored state or publish anything.
+
+The downloader uses a rolling queue of 50 concurrent leaderboard workers,
+matching Scrape3's download phase, with persistent per-thread HTTP connections.
+Catalog discovery uses 20 concurrent requests. A full scan first registers all
+published IDs, then downloads their boards without waiting for each ten-row
+catalog page. Both phases resume from private cloud checkpoints, including
+checkpoints created by the older updater. Completed boards are not fetched again.
+All requests share a 50-request/second cap; server rate-limit responses pause
+every worker before retrying. Pending boards cannot be exported or published.
 
 The game server accepts ten-row catalog pages and limits offsets. Discovery
 uses its real publication timestamps and recursively splits date windows when
@@ -50,8 +62,9 @@ scores never determine ties or change the metric calculations.
 
 Updates replace complete level rows. Aggregates are rebuilt from the private
 baseline so a changed level cannot be counted twice. HTTP failures preserve
-prior data and do not turn failures into empty boards. Failed full-scan pages
-are retried from the same cursor. A complete scan must pass a level-count check
+prior data and do not turn failures into empty boards. Failed catalog batches
+keep their cursor; failed downloads retain completed rows and retry pending IDs.
+A complete scan must pass a level-count check
 before replacing the active baseline. Site publication preserves the current
 tree and changes only the allowlisted data files. A successful Pages deployment
 is verified before the daily run is recorded as successful.
@@ -81,7 +94,9 @@ is verified before the daily run is recorded as successful.
 | `R2_ENDPOINT` | R2's S3 API endpoint, e.g. `https://ACCOUNT_ID.r2.cloudflarestorage.com` |
 | `R2_BUCKET` | `nv2-leaderboard-state` |
 | `SITE_APP_ID` | Publishing GitHub App ID (preferred auth) |
-| `MAX_REQUESTS_PER_SECOND` | `8` by default, shared across every worker and endpoint |
+| `MAX_REQUESTS_PER_SECOND` | `50` by default, shared across every worker and endpoint |
+| `NETWORK_WORKERS` | `50` concurrent leaderboard downloads |
+| `CATALOG_WORKERS` | `20` concurrent catalog requests, at most NETWORK_WORKERS |
 | `UPDATER_ENABLED` | `false` until setup and preflight are complete; `true` enables schedules |
 
 ### Repository secrets

@@ -15,6 +15,8 @@ def write_json(path: Path, payload):
 
 
 def export_site(db, output: Path, now: datetime, elite_slots: int = 10):
+    if db.execute("SELECT 1 FROM levels WHERE level_id>=1000 AND checked_at='' LIMIT 1").fetchone():
+        raise RuntimeError('Refusing to publish unfetched user-level boards.')
     output.mkdir(parents=True, exist_ok=True)
     profiles = {}
     level_count = 0
