@@ -131,6 +131,23 @@ class DatabaseTests(unittest.TestCase):
             refresh_daily(self.db, game, NOW)
         self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels').fetchone()[0]), [['Old', 10]])
 
+    def test_empty_campaign_response_does_not_erase_previous_data(self):
+        replace_levels(self.db, [Level(1, '', 'Metanet', '')], {1: [['Old', 10]]}, NOW)
+        game = Mock()
+        game.recent.return_value = [Level(i, NOW.isoformat(), 'M', '') for i in range(1000, 2000)]
+        game.boards.return_value = {i: [] for i in [*range(1, 601), *range(1000, 2000)]}
+        with self.assertRaises(RuntimeError):
+            refresh_daily(self.db, game, NOW)
+        self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels WHERE level_id=1').fetchone()[0]), [['Old', 10]])
+
+    def test_candidate_export_rejects_empty_campaign(self):
+        self.campaign()
+        levels = [Level(i, NOW.isoformat(), 'M', '') for i in range(1000, 1010)]
+        replace_levels(self.db, levels, {x.id: [['Alpha', 10]] for x in levels}, NOW)
+        replace_levels(self.db, [Level(1, '', 'Metanet', '')], {1: []}, NOW)
+        with self.assertRaises(RuntimeError):
+            export_site(self.db, self.root / 'output', NOW)
+
     def test_full_scan_does_not_advance_failed_page(self):
         windows = [[NOW.isoformat(sep=' '), (NOW + timedelta(days=1)).isoformat(sep=' '), 0]]
         set_meta(self.db, 'windows', windows)

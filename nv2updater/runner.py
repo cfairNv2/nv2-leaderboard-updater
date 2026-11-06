@@ -40,6 +40,8 @@ def refresh_daily(db, game, now, since=None):
     campaign = [Level(i, '', 'Metanet', '') for i in range(1, 601)]
     levels = campaign + list(targets.values())
     values = game.boards([level.id for level in levels])
+    if any(not values[level.id] for level in campaign):
+        raise RuntimeError('A campaign board is unexpectedly empty; previous data was preserved.')
     replace_levels(db, levels, values, now)
     print(f'Daily refresh: 600 Metanet levels and {len(targets)} published user levels.')
 
@@ -194,6 +196,9 @@ def run(mode, max_minutes):
                 refresh_daily(full, game, utc_now(), get_meta(full, 'started_at'))
                 set_meta(full, 'baseline_complete', True)
                 full.commit()
+                # Validate the complete candidate before switching the durable
+                # active baseline. Failed validation leaves the old one intact.
+                export_site(full, root / 'candidate-validation', utc_now(), elite_slots=10)
                 if active:
                     active.close()
                 full.close()

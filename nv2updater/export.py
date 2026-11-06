@@ -68,6 +68,8 @@ def export_site(db, output: Path, now: datetime, elite_slots: int = 10):
     campaign = list(db.execute('SELECT level_id, entries FROM levels WHERE level_id BETWEEN 1 AND 600 ORDER BY level_id'))
     if len(campaign) != 600:
         raise RuntimeError('Campaign refresh does not contain all 600 levels.')
+    if any(not json.loads(raw) for _, raw in campaign):
+        raise RuntimeError('Refusing to publish an unexpectedly empty campaign board.')
     with (output / 'metanet_leaderboards.csv').open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.writer(stream, lineterminator='\n')
         writer.writerow(['level_id', 'rank', 'player', 'frames', 'is_0th', 'fetch_status'])

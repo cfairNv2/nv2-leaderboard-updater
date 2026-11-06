@@ -48,4 +48,4 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - name: Refresh private data and publish static outputs
-        run: python -m nv2updater --mode "$MODE" --max-minutes 270
+        run: python -u -m nv2updater --mode "$MODE" --max-minutes 270
