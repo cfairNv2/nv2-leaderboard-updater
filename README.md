@@ -8,40 +8,37 @@ The live-data command refuses to run on a personal computer.
 ## Operation
 
 - Scheduled at 09:17, 15:17, and 21:17 UTC. The first successful run on each
-  America/Chicago calendar day refreshes all 600 campaign levels and the most
-  recent 1000 actual published ULs. Later starts are catch-up opportunities.
-- Newly published levels missed during an outage or long full scan are also
-  collected, even if more than 1000 were published in that interval.
-- A complete UL scan starts automatically when the calendar month changes.
-  The first run also starts a complete baseline; it never uses Excel or a local
-  raw-data file. Full scans save progress about every 5 minutes, stop before
-  the Actions time limit, and continue on the next scheduled start.
+  America/Chicago calendar day refreshes all 600 campaign boards plus a range
+  anchored at H, the highest saved user ID with a nonempty leaderboard:
+  **H-999 through H+100, inclusive**, clamped to the six-digit user ID range.
+  This is 1000 recent IDs and the next 100. Every ID is fetched again, including
+  previous empty/404 results. The next day's H is determined from saved boards.
+- A monthly full scan queries **every ID from 001000 through the current working
+  upper bound**, including gaps, unpublished IDs, and previously empty boards.
+  Each new monthly/manual full scan starts a fresh database. HTTP 404 for a UL
+  means no board; temporary HTTP/network errors are retried and preserve data.
+- Full scans save progress about every 5 minutes, stop before the Actions time
+  limit, and resume their pending IDs on the next scheduled start. This does
+  not skip IDs in future full scans; it only resumes the same unfinished scan.
+- One-time conversion of the old catalog scan fills all missing IDs through
+  its highest known ID while retaining boards already checked in that scan.
+  The catalog endpoint and publication dates are no longer used.
 - To request a 100% refresh: **Actions > Update leaderboard data > Run workflow >
   mode: full**. If a full scan is underway, this resumes it.
 - `daily` forces a fresh daily pull; `preflight` checks setup without saving
   game data or publishing anything; `auto` follows normal scheduling rules.
-- `benchmark` compares the former eight-worker/ten-level batches with the
-  parallel downloader on 240 real published levels. It prints timings only;
-  it does not change stored state or publish anything.
 
 The downloader uses a rolling queue of 50 concurrent leaderboard workers,
 matching Scrape3's download phase, with persistent per-thread HTTP connections.
-Catalog discovery uses 20 concurrent requests. A full scan first registers all
-published IDs, then downloads their boards without waiting for each ten-row
-catalog page. Both phases resume from private cloud checkpoints, including
-checkpoints created by the older updater. Completed boards are not fetched again.
 All requests share a 50-request/second cap; server rate-limit responses pause
-every worker before retrying. Pending boards cannot be exported or published.
-
-The game server accepts ten-row catalog pages and limits offsets. Discovery
-uses its real publication timestamps and recursively splits date windows when
-an offset limit is reached. It never guesses a future upper ID. A catalog-
-confirmed published level can legitimately have no leaderboard entries.
+all workers before retrying. Every 1000 checked IDs produces a progress line.
+Every tenth progress line includes an estimated time remaining based on this
+run's measured throughput and pending ID count. It is a scan-time estimate;
+final aggregation and website deployment take additional time.
 
 Older UL scores remain at their previous values between complete scans.
-Monthly scans rebuild the published-level registry, removing unpublished
-levels. The complete private baseline retains low-board-count players so their
-future totals can still be counted accurately.
+The complete private baseline retains low-board-count players so their future
+public totals can still be counted accurately.
 
 ## Public data rules
 
@@ -62,9 +59,9 @@ scores never determine ties or change the metric calculations.
 
 Updates replace complete level rows. Aggregates are rebuilt from the private
 baseline so a changed level cannot be counted twice. HTTP failures preserve
-prior data and do not turn failures into empty boards. Failed catalog batches
-keep their cursor; failed downloads retain completed rows and retry pending IDs.
-A complete scan must pass a level-count check
+prior data and do not turn failures into empty boards. Failed downloads retain
+completed rows and retry pending IDs. A complete scan must verify that every
+ID in its saved range has been checked
 before replacing the active baseline. Site publication preserves the current
 tree and changes only the allowlisted data files. A successful Pages deployment
 is verified before the daily run is recorded as successful.
@@ -96,7 +93,6 @@ is verified before the daily run is recorded as successful.
 | `SITE_APP_ID` | Publishing GitHub App ID (preferred auth) |
 | `MAX_REQUESTS_PER_SECOND` | `50` by default, shared across every worker and endpoint |
 | `NETWORK_WORKERS` | `50` concurrent leaderboard downloads |
-| `CATALOG_WORKERS` | `20` concurrent catalog requests, at most NETWORK_WORKERS |
 | `UPDATER_ENABLED` | `false` until setup and preflight are complete; `true` enables schedules |
 
 ### Repository secrets

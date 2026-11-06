@@ -16,11 +16,10 @@ on:
           - daily
           - full
           - preflight
-          - benchmark
 permissions:
   contents: read
 concurrency:
-  group: ${{ (inputs.mode == 'benchmark' || inputs.mode == 'preflight') && 'nv2-private-read-check' || 'nv2-private-updater' }}
+  group: ${{ inputs.mode == 'preflight' && 'nv2-private-read-check' || 'nv2-private-updater' }}
   cancel-in-progress: false
 jobs:
   update:
@@ -40,7 +39,6 @@ jobs:
       SITE_PUBLISH_TOKEN: ${{ secrets.SITE_PUBLISH_TOKEN }}
       MAX_REQUESTS_PER_SECOND: ${{ vars.MAX_REQUESTS_PER_SECOND || '50' }}
       NETWORK_WORKERS: ${{ vars.NETWORK_WORKERS || '50' }}
-      CATALOG_WORKERS: ${{ vars.CATALOG_WORKERS || '20' }}
     steps:
       - uses: actions/checkout@v6
         with:

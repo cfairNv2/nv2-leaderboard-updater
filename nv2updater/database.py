@@ -45,17 +45,3 @@ def register_levels(db, levels: list[Level]) -> int:
     cursor = db.executemany('INSERT OR IGNORE INTO levels VALUES (?, ?, ?, ?, ?, ?)',
         [(level.id, level.published, level.author, level.title, '[]', '') for level in rows.values()])
     return cursor.rowcount
-
-
-def full_windows(now: datetime) -> list[list]:
-    windows = []
-    start = datetime(2013, 1, 1)
-    end = now.replace(microsecond=0)
-    from datetime import timedelta
-    end += timedelta(days=1)
-    while start < end:
-        next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
-        stop = min(next_month, end)
-        windows.append([start.isoformat(sep=' '), stop.isoformat(sep=' '), 0])
-        start = stop
-    return windows

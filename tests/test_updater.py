@@ -1,4 +1,5 @@
 import io
+from contextlib import redirect_stdout
 import json
 import tempfile
 import threading
@@ -10,9 +11,10 @@ from unittest.mock import Mock, patch
 
 from nv2updater.database import connect, get_meta, register_levels, replace_levels, set_meta
 from nv2updater.export import export_site
-from nv2updater.game import Game, GameError, Level, OffsetLimit, decode_board, parse_catalog
+from nv2updater.game import Game, GameError, Level, decode_board
 from nv2updater.publish import FILES, Publisher
-from nv2updater.runner import advance_full, local_date, refresh_daily, run
+from nv2updater.runner import local_date, run
+from nv2updater.scan import Progress, advance_full, highest_board_id, prepare_full, refresh_daily, validate_full, working_upper_bound
 from nv2updater.storage import Storage
 
 
@@ -52,16 +54,6 @@ class ProtocolTests(unittest.TestCase):
         finally:
             game.close()
 
-    def test_catalog_end_precedes_speculative_offset_error(self):
-        game = Game(catalog_workers=2)
-        level = Level(1000, NOW.isoformat(), 'M', '')
-        game.pages = Mock(side_effect=[{0: ([level], True)},
-            {20: OffsetLimit(), 10: ([], False)}])
-        try:
-            self.assertEqual(list(game.window(NOW, NOW + timedelta(days=1))), [1000])
-            self.assertEqual(game.pages.call_args.args[2], [10, 20])
-        finally:
-            game.close()
 
     def test_rate_limit_pauses_all_workers_and_honors_retry_after(self):
         game = Game()
@@ -104,37 +96,8 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(GameError):
                 decode_board(data)
 
-    def test_catalog_accepts_unescaped_title_and_excludes_unpublished(self):
-        def row(id, author):
-            return f'<row><level_id>{id}</level_id><username>{author}</username><timestamp>2026-11-05 00:00:00</timestamp><level_name>A & B</level_name></row>'
-        rows, more = parse_catalog('<xml>' + row(1001, 'Maker') + row(1002, 'UNPUBLISHED') + '<end>More</end></xml>')
-        self.assertEqual([x.id for x in rows], [1001])
-        self.assertEqual(rows[0].title, 'A & B')
-        self.assertTrue(more)
-        with self.assertRaises(OffsetLimit):
-            parse_catalog('<xml><error>Offset too large</error></xml>')
-        with self.assertRaises(GameError):
-            parse_catalog('<xml><row>truncated')
 
-    def test_offset_limit_splits_date_windows_without_losing_ids(self):
-        class Catalog(Game):
-            def page(self, start, end, offset):
-                if end - start > timedelta(seconds=4):
-                    raise OffsetLimit()
-                return [Level(1000 + start.second, start.isoformat(), 'Maker', '')], False
-        game = Catalog()
-        try:
-            rows = game.window(NOW, NOW + timedelta(seconds=8))
-            self.assertEqual(set(rows), {1000, 1004})
-        finally:
-            game.close()
 
-    def test_recent_uses_publication_order_not_consecutive_ids(self):
-        class Catalog(Game):
-            def window(self, start, end):
-                return {9000: Level(9000, '2026-11-01 00:00:00', 'M', ''),
-                        3000: Level(3000, '2026-11-04 00:00:00', 'M', '')}
-        self.assertEqual(Catalog().recent(NOW, count=1)[0].id, 3000)
 
 
 class DatabaseTests(unittest.TestCase):
@@ -193,8 +156,7 @@ class DatabaseTests(unittest.TestCase):
         original = Level(1000, NOW.isoformat(), 'M', '')
         replace_levels(self.db, [original], {1000: [['Old', 10]]}, NOW)
         game = Mock()
-        game.recent.return_value = [Level(i, NOW.isoformat(), 'M', '') for i in range(1000, 2000)]
-        game.boards.side_effect = GameError('offline')
+        game.iter_boards.side_effect = GameError('offline')
         with self.assertRaises(GameError):
             refresh_daily(self.db, game, NOW)
         self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels').fetchone()[0]), [['Old', 10]])
@@ -202,8 +164,8 @@ class DatabaseTests(unittest.TestCase):
     def test_empty_campaign_response_does_not_erase_previous_data(self):
         replace_levels(self.db, [Level(1, '', 'Metanet', '')], {1: [['Old', 10]]}, NOW)
         game = Mock()
-        game.recent.return_value = [Level(i, NOW.isoformat(), 'M', '') for i in range(1000, 2000)]
-        game.boards.return_value = {i: [] for i in [*range(1, 601), *range(1000, 2000)]}
+        replace_levels(self.db, [Level(1000, '', '', '')], {1000: [['Old', 10]]}, NOW)
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter((i, []) for i in ids)
         with self.assertRaises(RuntimeError):
             refresh_daily(self.db, game, NOW)
         self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels WHERE level_id=1').fetchone()[0]), [['Old', 10]])
@@ -216,38 +178,13 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             export_site(self.db, self.root / 'output', NOW)
 
-    def test_full_scan_does_not_advance_failed_catalog_batch(self):
-        windows = [[NOW.isoformat(sep=' '), (NOW + timedelta(days=1)).isoformat(sep=' '), 0]]
-        set_meta(self.db, 'windows', windows)
-        self.db.commit()
-        game = Mock()
-        game.PAGE_SIZE = 10
-        game.pages.side_effect = GameError('offline')
-        with self.assertRaises(GameError):
-            advance_full(self.db, game, time.monotonic() + 10, Mock())
-        self.assertEqual(get_meta(self.db, 'windows'), windows)
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM levels').fetchone()[0], 0)
 
-    def test_full_scan_resumes_saved_cursor_and_deduplicates_overlap(self):
-        set_meta(self.db, 'windows', [[NOW.isoformat(sep=' '), (NOW + timedelta(days=1)).isoformat(sep=' '), 10]])
-        self.db.commit()
-        game = Mock()
-        game.PAGE_SIZE = 10
-        game.catalog_workers = 2
-        level = Level(1000, NOW.isoformat(), 'M', '')
-        game.pages.return_value = {10: ([level, level], False), 20: OffsetLimit()}
-        game.iter_boards.return_value = iter([(1000, [['Alpha', 100]])])
-        self.assertTrue(advance_full(self.db, game, time.monotonic() + 10, Mock()))
-        self.assertEqual(game.pages.call_args.args[2], [10, 20])
-        self.assertEqual(get_meta(self.db, 'windows'), [])
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM levels').fetchone()[0], 1)
 
     def test_download_failure_keeps_successes_and_resumes_only_pending(self):
-        set_meta(self.db, 'windows', [])
         levels = [Level(i, NOW.isoformat(), 'M', '') for i in range(1000, 1003)]
-        register_levels(self.db, levels)
+        prepare_full(self.db, 1002)
         # An empty but successfully fetched board must not be confused with a
-        # catalog ID whose board has not been downloaded yet.
+        # level ID whose board has not been downloaded yet.
         def partial(ids, **kwargs):
             yield 1000, []
             raise GameError('offline')
@@ -263,19 +200,9 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(game.iter_boards.call_args.args[0], [1001, 1002])
         self.assertEqual(get_meta(self.db, 'phase'), 'complete')
 
-    def test_old_checkpoint_boards_survive_registration(self):
-        level = Level(1000, NOW.isoformat(), 'M', '')
-        replace_levels(self.db, [level], {1000: [['Original', 42]]}, NOW)
-        self.assertEqual(register_levels(self.db, [level, level]), 0)
-        self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels').fetchone()[0]), [['Original', 42]])
-        set_meta(self.db, 'windows', [])
-        game = Mock()
-        self.assertTrue(advance_full(self.db, game, time.monotonic() + 10, Mock()))
-        game.iter_boards.assert_not_called()
 
     def test_expired_deadline_preserves_pending_status(self):
-        set_meta(self.db, 'windows', [])
-        register_levels(self.db, [Level(1000, NOW.isoformat(), 'M', '')])
+        prepare_full(self.db, 1000)
         game = Mock()
         self.assertFalse(advance_full(self.db, game, time.monotonic() - 1, Mock()))
         self.assertNotEqual(get_meta(self.db, 'phase'), 'complete')
@@ -286,6 +213,58 @@ class DatabaseTests(unittest.TestCase):
         register_levels(self.db, [Level(1000, NOW.isoformat(), 'M', '')])
         with self.assertRaisesRegex(RuntimeError, 'unfetched'):
             export_site(self.db, self.root / 'output', NOW)
+
+    def test_daily_queries_exact_range_and_rechecks_empty_boards(self):
+        replace_levels(self.db, [Level(i, '', '', '') for i in [2500, 3000, 4000]],
+            {2500: [], 3000: [['Alpha', 100]], 4000: []}, NOW)
+        game = Mock()
+        def boards(ids, **kwargs):
+            for i in ids:
+                yield i, [['New', 200]] if i <= 600 or i in (2500, 3100) else []
+        game.iter_boards.side_effect = boards
+        refresh_daily(self.db, game, NOW)
+        requested = game.iter_boards.call_args.args[0]
+        self.assertEqual(requested, [*range(1, 601), *range(2001, 3101)])
+        self.assertEqual(highest_board_id(self.db), 3100)
+        self.assertEqual(json.loads(self.db.execute('SELECT entries FROM levels WHERE level_id=2500').fetchone()[0]), [['New', 200]])
+
+    def test_conversion_fills_gaps_and_only_reuses_checked_rows_once(self):
+        replace_levels(self.db, [Level(1001, '', '', '')], {1001: [['Saved', 10]]}, NOW)
+        register_levels(self.db, [Level(1003, '', '', '')])
+        prepare_full(self.db, working_upper_bound(self.db), reuse_existing=True)
+        game = Mock()
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter((i, []) for i in ids)
+        self.assertTrue(advance_full(self.db, game, time.monotonic() + 10, Mock()))
+        self.assertEqual(game.iter_boards.call_args.args[0], [1000, 1002, 1003])
+        validate_full(self.db)
+        # A normal next-month scan starts empty and must request all four IDs.
+        other = connect(self.root / 'next-month.sqlite')
+        try:
+            prepare_full(other, 1003)
+            game.iter_boards.reset_mock()
+            self.assertTrue(advance_full(other, game, time.monotonic() + 10, Mock()))
+            self.assertEqual(game.iter_boards.call_args.args[0], [1000, 1001, 1002, 1003])
+        finally:
+            other.close()
+
+    def test_missing_id_fails_completeness_even_with_no_pending_rows(self):
+        prepare_full(self.db, 1001)
+        self.db.execute('DELETE FROM levels WHERE level_id=1000')
+        self.db.execute("UPDATE levels SET checked_at='synthetic'")
+        with self.assertRaisesRegex(RuntimeError, 'missing or unfinished'):
+            validate_full(self.db)
+
+    def test_eta_is_reported_on_tenth_progress_line(self):
+        output = io.StringIO()
+        with patch('nv2updater.scan.time.monotonic', return_value=0):
+            progress = Progress('Full progress', 20000)
+        with patch('nv2updater.scan.time.monotonic', return_value=100), redirect_stdout(output):
+            for level_id in range(10000):
+                progress.advance(level_id)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 10)
+        self.assertNotIn('Estimated time remaining', '\n'.join(lines[:9]))
+        self.assertIn('Estimated time remaining: 0h 1m 40s', lines[9])
 
 
 class FakeS3:
