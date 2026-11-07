@@ -5,8 +5,9 @@ import math
 import time
 from datetime import datetime, timezone
 
-from .database import get_meta, record_failure, replace_levels, set_meta
+from .database import exclude_levels, excluded_ids, get_meta, record_failure, replace_levels, set_meta
 from .game import GameError, Level
+from .rules import excluded_user_level
 
 
 FIRST_UL = 1000
@@ -19,12 +20,18 @@ def utc_now():
 
 
 def highest_board_id(db):
-    row = db.execute("SELECT MAX(level_id) FROM levels WHERE level_id>=1000 AND checked_at<>'' AND entries<>'[]'").fetchone()
+    # An excluded ID still proves that a published board exists there. Keep
+    # discovery moving forward without retaining that board's contents.
+    row = db.execute("""SELECT MAX(level_id) FROM (
+        SELECT level_id FROM levels WHERE level_id>=1000 AND checked_at<>'' AND entries<>'[]'
+        UNION ALL SELECT level_id FROM excluded_levels)""").fetchone()
     return row[0]
 
 
 def working_upper_bound(*databases):
-    highest = max((db.execute('SELECT COALESCE(MAX(level_id), 0) FROM levels WHERE level_id>=1000').fetchone()[0]
+    highest = max((db.execute('''SELECT COALESCE(MAX(level_id), 0) FROM (
+        SELECT level_id FROM levels WHERE level_id>=1000
+        UNION ALL SELECT level_id FROM excluded_levels)''').fetchone()[0]
                    for db in databases if db is not None), default=0)
     if not FIRST_UL <= highest <= MAX_ID:
         raise RuntimeError('No valid saved user-level upper bound is available.')
@@ -62,10 +69,12 @@ def refresh_daily(db, game, now):
         raise RuntimeError('No saved user-level board is available to anchor the daily range.')
     start, end = max(FIRST_UL, highest - 999), min(MAX_ID, highest + 100)
     ids = [*range(1, 601), *range(start, end + 1)]
+    banned = excluded_ids(db)
     retries = {row[0] for row in db.execute('SELECT level_id FROM failures')}
     ids += sorted(retries - set(ids))
+    ids = [i for i in ids if i not in banned]
     print(f'Daily range: {start:06d}-{end:06d}, anchored at highest board ID {highest:06d}; '
-          'also refreshing all 600 Metanet boards.')
+          f'also refreshing all 600 Metanet boards; {len(banned & set(range(start, end + 1)))} excluded IDs skipped.')
     values = {}
     progress = Progress('Daily progress', len(ids))
     consecutive_failures = 0
@@ -105,6 +114,7 @@ def prepare_full(db, upper, *, reuse_existing=False, previous=None):
     if not reuse_existing and db.execute('SELECT 1 FROM levels WHERE level_id>=1000 LIMIT 1').fetchone():
         raise RuntimeError('A normal full scan must start with a fresh database.')
     if previous is not None:
+        exclude_levels(db, excluded_ids(previous))
         cursor = previous.execute('SELECT * FROM levels WHERE level_id BETWEEN 1000 AND ?', (upper,))
         while rows := cursor.fetchmany(10000):
             db.executemany('INSERT INTO levels VALUES (?, ?, ?, ?, ?, ?)',
@@ -114,14 +124,16 @@ def prepare_full(db, upper, *, reuse_existing=False, previous=None):
                        previous.execute('SELECT * FROM levels WHERE level_id BETWEEN 1 AND 600'))
     # For the one-time migration, INSERT OR IGNORE preserves checked boards from
     # this in-progress scan. New monthly scans always use a new empty database.
+    banned = excluded_ids(db)
     for start in range(FIRST_UL, upper + 1, 10000):
         db.executemany('INSERT OR IGNORE INTO levels VALUES (?, ?, ?, ?, ?, ?)',
-            ((i, '', '', '', '[]', '') for i in range(start, min(upper + 1, start + 10000))))
+            ((i, '', '', '', '[]', '') for i in range(start, min(upper + 1, start + 10000)) if i not in banned))
     set_meta(db, 'scan_strategy', STRATEGY)
     set_meta(db, 'upper_bound', upper)
     set_meta(db, 'phase', 'boards')
     db.commit()
     checked = db.execute("SELECT COUNT(*) FROM levels WHERE level_id BETWEEN 1000 AND ? AND checked_at<>''", (upper,)).fetchone()[0]
+    checked += sum(FIRST_UL <= i <= upper for i in banned)
     print(f'Consecutive scan ready: 001000-{upper:06d}; {checked} previously checked IDs retained; '
           f'{upper - FIRST_UL + 1 - checked} IDs pending.')
 
@@ -130,7 +142,9 @@ def validate_full(db):
     upper = get_meta(db, 'upper_bound')
     if get_meta(db, 'scan_strategy') != STRATEGY or not isinstance(upper, int):
         raise RuntimeError('Full scan has no consecutive-ID range.')
-    count, checked = db.execute("SELECT COUNT(*), SUM(checked_at<>'') FROM levels WHERE level_id BETWEEN 1000 AND ?", (upper,)).fetchone()
+    count, checked = db.execute('''SELECT COUNT(*), SUM(checked) FROM (
+        SELECT level_id, checked_at<>'' AS checked FROM levels WHERE level_id BETWEEN 1000 AND ?
+        UNION ALL SELECT level_id, 1 FROM excluded_levels WHERE level_id BETWEEN 1000 AND ?)''', (upper, upper)).fetchone()
     if count != upper - FIRST_UL + 1 or checked != count:
         raise RuntimeError('Full scan has missing or unfinished IDs; active data was preserved.')
 
@@ -144,8 +158,9 @@ def extend_full(db, upper):
         raise RuntimeError('Full scan upper bound is outside the six-digit ID range.')
     if upper <= current:
         return
+    banned = excluded_ids(db)
     db.executemany('INSERT OR IGNORE INTO levels VALUES (?, ?, ?, ?, ?, ?)',
-        ((i, '', '', '', '[]', '') for i in range(current + 1, upper + 1)))
+        ((i, '', '', '', '[]', '') for i in range(current + 1, upper + 1) if i not in banned))
     set_meta(db, 'upper_bound', upper)
     set_meta(db, 'phase', 'boards')
     db.commit()
@@ -179,9 +194,12 @@ def advance_full(db, game, deadline, checkpoint, checkpoint_seconds=300):
                 record_failure(db, level_id, entries, utc_now())
                 consecutive_failures += 1
             else:
-                db.execute('UPDATE levels SET entries=?, checked_at=? WHERE level_id=?',
-                    (json.dumps(entries, ensure_ascii=False, separators=(',', ':')),
-                     utc_now().isoformat(timespec='seconds'), level_id))
+                if excluded_user_level(level_id, entries):
+                    exclude_levels(db, [level_id])
+                else:
+                    db.execute('UPDATE levels SET entries=?, checked_at=? WHERE level_id=?',
+                        (json.dumps(entries, ensure_ascii=False, separators=(',', ':')),
+                         utc_now().isoformat(timespec='seconds'), level_id))
                 db.execute('DELETE FROM failures WHERE level_id=?', (level_id,))
                 consecutive_failures = 0
             batch_count += 1

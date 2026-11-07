@@ -7,6 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .database import excluded_ids
+from .rules import excluded_user_level
+
 
 def write_json(path: Path, payload):
     with path.open('w', encoding='utf-8', newline='\n') as stream:
@@ -20,9 +23,12 @@ def export_site(db, output: Path, now: datetime, elite_slots: int = 10):
     output.mkdir(parents=True, exist_ok=True)
     profiles = {}
     level_count = 0
+    banned = excluded_ids(db)
     for level_id, raw in db.execute('SELECT level_id, entries FROM levels WHERE level_id >= 1000 ORDER BY level_id'):
-        level_count += 1
         entries = json.loads(raw)
+        if level_id in banned or excluded_user_level(level_id, entries):
+            continue
+        level_count += 1
         seen = set()
         elite = len(entries) < elite_slots
         for place, (name, frames) in enumerate(entries):

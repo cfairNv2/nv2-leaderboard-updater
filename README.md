@@ -65,6 +65,16 @@ Only these existing static files can be published:
 - `site/site_metadata.json`
 
 No scraper code, database, credentials, or full UL boards are published.
+If `swipenet` appears anywhere on a user-level board (case insensitive), the
+entire level is permanently excluded. No player receives any contribution from
+that level, and its board, title, author, and failure records are discarded.
+Only its ID is retained privately to prevent reintroduction and unnecessary
+requests. This rule never applies to Metanet levels. Existing active and
+in-progress cloud snapshots are cleaned before an update, and all public
+aggregates are rebuilt from the remaining levels. Daily/monthly scans skip
+known excluded IDs; those IDs still count as handled when validating a scan
+and determining how far discovery has reached.
+
 All public UL profiles and their lists require at least 10 total UL boards.
 The existing frontend automatically excludes these omitted profiles from
 rankings and search. Its existing top-1000 rankings and average-place minimum

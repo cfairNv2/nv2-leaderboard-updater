@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from nv2updater.database import connect, get_meta, record_failure, register_levels, replace_levels, set_meta
+from nv2updater.database import connect, excluded_ids, get_meta, purge_excluded_levels, record_failure, register_levels, replace_levels, set_meta
 from nv2updater.export import export_site
 from nv2updater.game import Game, GameError, Level, decode_board
 from nv2updater.publish import FILES, Publisher
@@ -155,6 +155,89 @@ class DatabaseTests(unittest.TestCase):
     def campaign(self):
         levels = [Level(i, '', 'Metanet', '') for i in range(1, 601)]
         replace_levels(self.db, levels, {x.id: [['Campaign', 5231]] for x in levels}, NOW)
+
+    def test_excluded_name_anywhere_discards_whole_ul_and_preserves_metanet(self):
+        for place in (0, 4, 9):
+            level_id = 1000 + place
+            entries = [[f'Other{i}', 100 - i] for i in range(10)]
+            entries[place][0] = ' sWiPeNeT '
+            replace_levels(self.db, [Level(level_id, '', 'Author', 'Title')], {level_id: entries}, NOW)
+            self.assertIsNone(self.db.execute('SELECT * FROM levels WHERE level_id=?', (level_id,)).fetchone())
+            self.assertIn(level_id, excluded_ids(self.db))
+        replace_levels(self.db, [Level(1, '', 'Metanet', ''), Level(1050, '', '', '')],
+                       {1: [['swipenet', 100]], 1050: [['swipenet2', 100]]}, NOW)
+        self.assertEqual(self.db.execute('SELECT level_id FROM levels ORDER BY level_id').fetchall(), [(1,), (1050,)])
+
+    def test_excluded_board_cannot_return_through_replacement_registry_or_retry(self):
+        level = Level(1000, '', '', '')
+        record_failure(self.db, 1000, GameError('old failure'), NOW)
+        replace_levels(self.db, [level], {1000: [['Other', 20], ['swipenet', 10]]}, NOW)
+        replace_levels(self.db, [level], {1000: [['Other', 30]]}, NOW)
+        register_levels(self.db, [level])
+        record_failure(self.db, 1000, GameError('later failure'), NOW)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM levels').fetchone()[0], 0)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM failures').fetchone()[0], 0)
+        self.assertEqual(excluded_ids(self.db), {1000})
+
+    def test_legacy_cleanup_removes_every_players_contributions_and_shares_exclusions(self):
+        self.campaign()
+        good = [Level(i, '', '', '') for i in range(1100, 1110)]
+        replace_levels(self.db, good, {x.id: [['Stable', 100]] for x in good}, NOW)
+        # Simulate boards in an older cloud snapshot written before this rule.
+        for i in range(1000, 1010):
+            self.db.execute('INSERT INTO levels VALUES (?, ?, ?, ?, ?, ?)',
+                (i, '', 'Old author', 'Old title', json.dumps([['Removed', 100], ['SWIPENET', 90]]), NOW.isoformat()))
+        export_site(self.db, self.root / 'guard-output', NOW)
+        guarded = json.loads((self.root / 'guard-output/user_leaderboards.json').read_text())
+        self.assertEqual([p['key'] for p in guarded['players']], ['stable'])
+        other = connect(self.root / 'candidate.sqlite')
+        try:
+            replace_levels(other, [Level(1000, '', '', '')], {1000: [['Old fallback', 1]]}, NOW)
+            self.assertEqual(purge_excluded_levels(self.db, other), [True, True])
+            self.assertEqual(excluded_ids(self.db), set(range(1000, 1010)))
+            self.assertEqual(excluded_ids(other), excluded_ids(self.db))
+            self.assertEqual(other.execute('SELECT COUNT(*) FROM levels').fetchone()[0], 0)
+            self.assertEqual(purge_excluded_levels(self.db, other), [False, False])
+            export_site(self.db, self.root / 'output', NOW)
+            payload = json.loads((self.root / 'output/user_leaderboards.json').read_text())
+            self.assertEqual(payload['levels'], 10)
+            self.assertEqual(payload['players'][0]['boards'], 10)
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM levels WHERE level_id<1000').fetchone()[0], 600)
+        finally:
+            other.close()
+
+    def test_full_scan_completes_with_exclusions_and_next_scan_skips_their_boards(self):
+        prepare_full(self.db, 1002)
+        game = Mock()
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter(
+            (i, [['Allowed', 100], ['swipenet', 90]] if i == 1001 else [['Allowed', 100]]) for i in ids)
+        self.assertTrue(advance_full(self.db, game, time.monotonic() + 10, Mock()))
+        validate_full(self.db)
+        self.assertIsNone(self.db.execute('SELECT * FROM levels WHERE level_id=1001').fetchone())
+        other = connect(self.root / 'next-month.sqlite')
+        try:
+            prepare_full(other, 1002, previous=self.db)
+            game.iter_boards.reset_mock()
+            self.assertTrue(advance_full(other, game, time.monotonic() + 10, Mock()))
+            self.assertEqual(game.iter_boards.call_args.args[0], [1000, 1002])
+            validate_full(other)
+            self.assertEqual(excluded_ids(other), {1001})
+        finally:
+            other.close()
+
+    def test_daily_discovery_keeps_moving_past_highest_excluded_id(self):
+        self.campaign()
+        replace_levels(self.db, [Level(4000, '', '', '')], {4000: [['swipenet', 100]]}, NOW)
+        self.assertEqual(highest_board_id(self.db), 4000)
+        self.assertEqual(working_upper_bound(self.db), 4000)
+        game = Mock()
+        game.iter_boards.side_effect = lambda ids, **kwargs: iter((i, [['Other', 100]]) for i in ids)
+        refresh_daily(self.db, game, NOW)
+        requested = game.iter_boards.call_args.args[0]
+        self.assertIn(4100, requested)
+        self.assertNotIn(4000, requested)
+        self.assertEqual(highest_board_id(self.db), 4100)
+        self.assertIsNone(self.db.execute('SELECT * FROM levels WHERE level_id=4000').fetchone())
 
     def test_metrics_ignore_score_ties_and_filter_every_public_ul_output(self):
         self.campaign()

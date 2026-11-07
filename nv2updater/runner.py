@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .database import connect, get_meta, set_meta
+from .database import connect, get_meta, purge_excluded_levels, set_meta
 from .export import export_site
 from .game import Game
 from .scan import advance_full, extend_full, highest_board_id, prepare_full, refresh_daily, validate_full, working_upper_bound
@@ -129,6 +129,12 @@ def run(mode, max_minutes):
             print('Published static data and verified Pages deployment:', json.dumps(counts))
 
         try:
+            snapshots = [db for db in (active, full) if db is not None]
+            changed = purge_excluded_levels(*snapshots)
+            if any(changed):
+                save(active_changed=active in snapshots and changed[snapshots.index(active)],
+                     full_changed=full in snapshots and changed[snapshots.index(full)])
+                print('Excluded user-level boards removed from private snapshots; rebuilding public totals.')
             if active and daily_due:
                 refresh_daily(active, game, now)
                 state['highest_board_id'] = highest_board_id(active)
