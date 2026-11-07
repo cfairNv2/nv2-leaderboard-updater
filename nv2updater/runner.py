@@ -71,8 +71,11 @@ def run(mode, max_minutes):
     publisher.preflight()
     game = Game(float(os.environ.get('MAX_REQUESTS_PER_SECOND', '50')),
                 workers=int(os.environ.get('NETWORK_WORKERS', '50')))
-    print(f'Network settings: {game.workers} leaderboard workers, '
-          f'{1 / game.interval:g} requests/second shared cap; consecutive IDs, no catalog search.')
+    if mode == 'publish':
+        print('Rebuilding static files from the saved cloud snapshot; no game-server requests.')
+    else:
+        print(f'Network settings: {game.workers} leaderboard workers, '
+              f'{1 / game.interval:g} requests/second shared cap; consecutive IDs, no catalog search.')
     if mode == 'preflight':
         try:
             game.board(1)
@@ -93,7 +96,9 @@ def run(mode, max_minutes):
         full_due = False
         if not manifest.get('active'):
             raise RuntimeError('The initial full baseline must finish before daily-only updates can run.')
-    if not daily_due and not full_due and not manifest.get('full'):
+    if mode == 'publish' and not manifest.get('active'):
+        raise RuntimeError('A complete saved baseline is required to rebuild the website.')
+    if mode != 'publish' and not daily_due and not full_due and not manifest.get('full'):
         print('The daily update already succeeded; no full refresh is due.')
         game.close()
         return
@@ -120,10 +125,11 @@ def run(mode, max_minutes):
                                   active_changed=active_changed, full_changed=full_changed, clear_full=clear_full)
             print('Private cloud checkpoint saved.')
 
-        def publish():
+        def publish(*, record_daily=True):
             counts = export_site(active, root / 'output', utc_now(), elite_slots=10)
             sha = publisher.publish(root / 'output')
-            state['last_daily_date'] = local_date(utc_now())
+            if record_daily:
+                state['last_daily_date'] = local_date(utc_now())
             state['last_published_commit'] = sha
             save()
             print('Published static data and verified Pages deployment:', json.dumps(counts))
@@ -135,6 +141,9 @@ def run(mode, max_minutes):
                 save(active_changed=active in snapshots and changed[snapshots.index(active)],
                      full_changed=full in snapshots and changed[snapshots.index(full)])
                 print('Excluded user-level boards removed from private snapshots; rebuilding public totals.')
+            if mode == 'publish':
+                publish(record_daily=False)
+                return
             if active and daily_due:
                 refresh_daily(active, game, now)
                 state['highest_board_id'] = highest_board_id(active)
@@ -193,7 +202,7 @@ def run(mode, max_minutes):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mode', choices=['auto', 'daily', 'full', 'preflight'], default='auto')
+    parser.add_argument('--mode', choices=['auto', 'daily', 'full', 'preflight', 'publish'], default='auto')
     parser.add_argument('--max-minutes', type=int, default=270)
     args = parser.parse_args()
     if not 20 <= args.max_minutes <= 300:

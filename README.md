@@ -34,6 +34,10 @@ The live-data command refuses to run on a personal computer.
   scheduled runs continue to determine their bounds from saved data.
 - `daily` forces a fresh daily pull; `preflight` checks setup without saving
   game data or publishing anything; `auto` follows normal scheduling rules.
+- `publish` rebuilds and publishes the site using the saved private cloud
+  baseline without querying the game server or changing the last daily-fetch
+  date. It can finish publication after a deployment interruption or apply a
+  data-exclusion rule without scanning the game again.
 
 The downloader uses a rolling queue of 50 concurrent leaderboard workers,
 matching Scrape3's download phase, with persistent per-thread HTTP connections.

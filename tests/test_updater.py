@@ -1,6 +1,7 @@
 import io
 from contextlib import redirect_stdout
 import json
+import shutil
 import tempfile
 import threading
 import time
@@ -452,6 +453,38 @@ class FakeS3:
 
 
 class StorageAndPublicationTests(unittest.TestCase):
+    def test_publish_only_rebuilds_cloud_snapshot_without_querying_game_or_marking_daily_fetch(self):
+        with fixtures() as directory:
+            baseline = Path(directory) / 'synthetic.sqlite'
+            db = connect(baseline)
+            levels = [Level(i, '', '', '') for i in [*range(1, 601), *range(1000, 1010)]]
+            replace_levels(db, levels, {x.id: [['Synthetic', 42]] for x in levels}, NOW)
+            db.close()
+            manifest = {'schema':1, 'active':{'key':'synthetic'}, 'full':None,
+                        'history':[], 'state':{'last_daily_date':'2026-11-01','last_snapshot_cleanup_month':'2026-11'}}
+            store, publisher, game = Mock(), Mock(), Mock()
+            store.manifest.return_value = manifest
+            store.save.return_value = manifest
+            def download(descriptor, destination):
+                if descriptor:
+                    shutil.copyfile(baseline, destination)
+            store.download.side_effect = download
+            publisher.publish.return_value = 'verified-commit'
+            env = {'GITHUB_ACTIONS':'true','GITHUB_REPOSITORY':'cfairNv2/nv2-leaderboard-updater',
+                   'UPDATER_REPO_TOKEN':'synthetic','R2_ENDPOINT':'https://synthetic.r2.cloudflarestorage.com',
+                   'R2_BUCKET':'synthetic','R2_ACCESS_KEY_ID':'synthetic','R2_SECRET_ACCESS_KEY':'synthetic',
+                   'SITE_REPOSITORY':'cfairNv2/nv2-metanet-records','SITE_PUBLISH_TOKEN':'synthetic'}
+            with patch.dict('os.environ', env, clear=True), patch('requests.get', return_value=Mock(ok=True, json=lambda:{'private':True})), \
+                    patch('boto3.client'), patch('nv2updater.runner.Storage', return_value=store), \
+                    patch('nv2updater.runner.Publisher', return_value=publisher), patch('nv2updater.runner.Game', return_value=game), \
+                    patch('nv2updater.runner.utc_now', return_value=NOW):
+                run('publish',270)
+            publisher.publish.assert_called_once()
+            game.board.assert_not_called()
+            game.iter_boards.assert_not_called()
+            self.assertEqual(store.save.call_args.args[1]['last_daily_date'],'2026-11-01')
+            self.assertEqual(store.save.call_args.args[1]['last_published_commit'],'verified-commit')
+
     def test_orphan_cleanup_preserves_active_and_recovery_snapshots(self):
         old = datetime.now(timezone.utc) - timedelta(days=30)
         recent = datetime.now(timezone.utc)

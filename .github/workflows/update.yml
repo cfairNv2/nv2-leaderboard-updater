@@ -16,6 +16,7 @@ on:
           - daily
           - full
           - preflight
+          - publish
       full_upper_bound:
         description: 'Optional upper ID for this full scan only; leave blank for normal automatic bounds'
         required: false
