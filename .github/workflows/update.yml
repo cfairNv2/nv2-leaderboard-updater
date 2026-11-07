@@ -1,9 +1,9 @@
 name: Update leaderboard data
 on:
   schedule:
-    # GitHub applies the IANA zone so this stays 3 a.m. local time year-round.
-    - cron: '0 3 * * *'
-      timezone: 'America/Chicago'
+    # One start per day, always in UTC. The first starts the monthly full scan.
+    - cron: '0 9 1 * *'
+    - cron: '0 9 2-31 * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 335
     env:
-      MODE: ${{ inputs.mode || 'auto' }}
+      MODE: ${{ inputs.mode || (github.event.schedule == '0 9 1 * *' && 'full' || 'auto') }}
       FULL_UPPER_BOUND: ${{ inputs.full_upper_bound }}
       UPDATER_REPO_TOKEN: ${{ github.token }}
       R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}

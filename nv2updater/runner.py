@@ -25,6 +25,13 @@ def local_date(now):
     return now.replace(tzinfo=timezone.utc).astimezone(ZoneInfo('America/Chicago')).date().isoformat()
 
 
+def full_refresh_due(state, now, mode):
+    # A scheduled first-of-month event runs in full mode. Auto may catch up on
+    # that same date, but must not start a new monthly scan on a later day.
+    return mode == 'full' or (mode == 'auto' and now.day == 1
+        and state.get('last_full_month') != now.strftime('%Y-%m'))
+
+
 def required(name):
     value = os.environ.get(name, '').strip()
     if not value:
@@ -79,9 +86,9 @@ def run(mode, max_minutes):
     manifest = store.manifest()
     state = dict(manifest['state'])
     today = local_date(now)
-    month = today[:7]
+    month = now.strftime('%Y-%m')
     daily_due = state.get('last_daily_date') != today or mode == 'daily'
-    full_due = state.get('last_full_month') != month or mode == 'full'
+    full_due = full_refresh_due(state, now, mode)
     if mode == 'daily':
         full_due = False
         if not manifest.get('active'):
@@ -159,7 +166,7 @@ def run(mode, max_minutes):
                 full = None
                 os.replace(full_path, active_path)
                 active = connect(active_path)
-                state['last_full_month'] = local_date(utc_now())[:7]
+                state['last_full_month'] = utc_now().strftime('%Y-%m')
                 state['last_full_completed_at'] = utc_now().isoformat()
                 state['highest_board_id'] = highest_board_id(active)
                 save(active_changed=True, clear_full=True)

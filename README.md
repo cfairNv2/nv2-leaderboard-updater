@@ -7,14 +7,17 @@ The live-data command refuses to run on a personal computer.
 
 ## Operation
 
-- Scheduled at 09:17, 15:17, and 21:17 UTC. The first successful run on each
+- Scheduled once daily at 09:00 UTC. The first successful run on each
   America/Chicago calendar day refreshes all 600 campaign boards plus a range
   anchored at H, the highest saved user ID with a nonempty leaderboard:
   **H-999 through H+100, inclusive**, clamped to the six-digit user ID range.
   This is 1000 recent IDs and the next 100. Every ID is fetched again, including
   previous empty/404 results. The next day's H is determined from saved boards.
   IDs that failed on an earlier update are retried too, regardless of their age.
-- A monthly full scan queries **every ID from 001000 through the current working
+- On the first of each month at 09:00 UTC, the scheduled run starts a monthly
+  full scan. Other days perform daily updates and resume an unfinished full
+  scan if necessary; they do not start a new monthly refresh. A monthly full
+  scan queries **every ID from 001000 through the current working
   upper bound**, including gaps, unpublished IDs, and previously empty boards.
   Each new monthly/manual full scan starts a fresh database. HTTP 404 for a UL
   means no board; temporary HTTP/network errors are retried and preserve data.

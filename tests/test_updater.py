@@ -13,7 +13,7 @@ from nv2updater.database import connect, get_meta, record_failure, register_leve
 from nv2updater.export import export_site
 from nv2updater.game import Game, GameError, Level, decode_board
 from nv2updater.publish import FILES, Publisher
-from nv2updater.runner import local_date, run
+from nv2updater.runner import full_refresh_due, local_date, run
 from nv2updater.scan import Progress, advance_full, extend_full, highest_board_id, prepare_full, refresh_daily, validate_full, working_upper_bound
 from nv2updater.storage import Storage
 
@@ -425,6 +425,14 @@ class StorageAndPublicationTests(unittest.TestCase):
 
     def test_daily_calendar_uses_chicago_date(self):
         self.assertEqual(local_date(datetime(2026, 11, 6, 2)), '2026-11-05')
+
+    def test_monthly_scan_starts_only_on_first_or_explicit_full(self):
+        state = {'last_full_month': '2026-10'}
+        self.assertTrue(full_refresh_due(state, datetime(2026, 11, 1, 9), 'auto'))
+        self.assertFalse(full_refresh_due(state, datetime(2026, 11, 2, 9), 'auto'))
+        self.assertFalse(full_refresh_due(state, datetime(2026, 11, 1, 9), 'daily'))
+        self.assertFalse(full_refresh_due({'last_full_month':'2026-11'}, datetime(2026, 11, 1, 9), 'auto'))
+        self.assertTrue(full_refresh_due(state, datetime(2026, 11, 6, 9), 'full'))
 
 
 if __name__ == '__main__':
