@@ -7,6 +7,29 @@ The live-data command refuses to run on a personal computer.
 
 ## Operation
 
+### Manual player CSV export
+
+Open **Actions > Export player user-level CSV > Run workflow**, enter an exact
+username (for example, `Giant Joe`), and start the run. When it finishes, use
+the **Download CSV artifact** link in its summary, or download the artifact
+under **Artifacts**. Extract `player-user-levels.csv` from the download.
+
+This separate, manual-only workflow reads the complete active R2 snapshot;
+it never fetches game boards, writes to R2, or publishes website changes.
+The CSV contains exactly two columns, `Level` and `Place`, one row per matching
+user level, sorted 9th to 0th and then by ascending numeric level ID. Names are
+matched exactly, ignoring case and surrounding spaces; a repeated player on
+one level is counted once at their best row position. Scores never alter places.
+The normal excluded-level rule applies, but there is no minimum-board-count
+restriction on this export. A player with no matches gets a header-only CSV.
+Artifacts remain in the private repository for 30 days; only the CSV is uploaded.
+
+The export reflects the saved data, including the usual daily recent-ID update
+and monthly full refresh. Its logs show the last daily and full update dates.
+An unfinished monthly candidate is not used in place of the active snapshot.
+
+### Automatic and full updates
+
 - Scheduled once daily at 09:00 UTC. The first successful run on each
   America/Chicago calendar day refreshes all 600 campaign boards plus a range
   anchored at H, the highest saved user ID with a nonempty leaderboard:

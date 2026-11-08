@@ -1,0 +1,46 @@
+name: Export player user-level CSV
+run-name: Export user-level boards for ${{ inputs.username }}
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: 'Exact player username (for example: Giant Joe)'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PLAYER_USERNAME: ${{ inputs.username }}
+      UPDATER_REPO_TOKEN: ${{ github.token }}
+      R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Export player boards from the saved cloud snapshot
+        run: python -u -m nv2updater.player_export
+      - name: Upload CSV only
+        id: csv
+        uses: actions/upload-artifact@v7
+        with:
+          name: player-user-levels-${{ github.run_id }}
+          path: output/player-user-levels.csv
+          if-no-files-found: error
+          retention-days: 30
+      - name: Add download link to run summary
+        env:
+          ARTIFACT_URL: ${{ steps.csv.outputs.artifact-url }}
+        run: |
+          printf '### Player user-level CSV\n\n[Download CSV artifact](%s)\n\nColumns: Level, Place. Sorted from 9th to 0th; level IDs ascend within each place.\n\nUses the saved cloud data; does not query the game server or update the website.\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
