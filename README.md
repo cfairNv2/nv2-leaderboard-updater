@@ -78,6 +78,9 @@ in-progress cloud snapshots are cleaned before an update, and all public
 aggregates are rebuilt from the remaining levels. Daily/monthly scans skip
 known excluded IDs; those IDs still count as handled when validating a scan
 and determining how far discovery has reached.
+Data-update logs end with `swipenet level count: N`, the total number of unique
+excluded level IDs across the active baseline and any in-progress full scan.
+This count is private and is never added to the website's static outputs.
 
 All public UL profiles and their lists require at least 10 total UL boards.
 The existing frontend automatically excludes these omitted profiles from

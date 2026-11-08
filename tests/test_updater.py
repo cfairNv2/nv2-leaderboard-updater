@@ -459,22 +459,30 @@ class StorageAndPublicationTests(unittest.TestCase):
             db = connect(baseline)
             levels = [Level(i, '', '', '') for i in [*range(1, 601), *range(1000, 1010)]]
             replace_levels(db, levels, {x.id: [['Synthetic', 42]] for x in levels}, NOW)
+            replace_levels(db, [Level(i, '', '', '') for i in (2000, 2001)],
+                           {i: [['swipenet', 42]] for i in (2000, 2001)}, NOW)
             db.close()
-            manifest = {'schema':1, 'active':{'key':'synthetic'}, 'full':None,
+            candidate = Path(directory) / 'candidate.sqlite'
+            db = connect(candidate)
+            replace_levels(db, [Level(i, '', '', '') for i in (2001, 2002)],
+                           {i: [['swipenet', 42]] for i in (2001, 2002)}, NOW)
+            db.close()
+            manifest = {'schema':1, 'active':{'key':'synthetic'}, 'full':{'key':'candidate'},
                         'history':[], 'state':{'last_daily_date':'2026-11-01','last_snapshot_cleanup_month':'2026-11'}}
             store, publisher, game = Mock(), Mock(), Mock()
             store.manifest.return_value = manifest
             store.save.return_value = manifest
             def download(descriptor, destination):
                 if descriptor:
-                    shutil.copyfile(baseline, destination)
+                    shutil.copyfile(baseline if descriptor['key'] == 'synthetic' else candidate, destination)
             store.download.side_effect = download
             publisher.publish.return_value = 'verified-commit'
             env = {'GITHUB_ACTIONS':'true','GITHUB_REPOSITORY':'cfairNv2/nv2-leaderboard-updater',
                    'UPDATER_REPO_TOKEN':'synthetic','R2_ENDPOINT':'https://synthetic.r2.cloudflarestorage.com',
                    'R2_BUCKET':'synthetic','R2_ACCESS_KEY_ID':'synthetic','R2_SECRET_ACCESS_KEY':'synthetic',
                    'SITE_REPOSITORY':'cfairNv2/nv2-metanet-records','SITE_PUBLISH_TOKEN':'synthetic'}
-            with patch.dict('os.environ', env, clear=True), patch('requests.get', return_value=Mock(ok=True, json=lambda:{'private':True})), \
+            output = io.StringIO()
+            with redirect_stdout(output), patch.dict('os.environ', env, clear=True), patch('requests.get', return_value=Mock(ok=True, json=lambda:{'private':True})), \
                     patch('boto3.client'), patch('nv2updater.runner.Storage', return_value=store), \
                     patch('nv2updater.runner.Publisher', return_value=publisher), patch('nv2updater.runner.Game', return_value=game), \
                     patch('nv2updater.runner.utc_now', return_value=NOW):
@@ -484,6 +492,9 @@ class StorageAndPublicationTests(unittest.TestCase):
             game.iter_boards.assert_not_called()
             self.assertEqual(store.save.call_args.args[1]['last_daily_date'],'2026-11-01')
             self.assertEqual(store.save.call_args.args[1]['last_published_commit'],'verified-commit')
+            # Count unique excluded levels across both snapshots, once at the end.
+            self.assertEqual(output.getvalue().splitlines().count('swipenet level count: 3'), 1)
+            self.assertEqual(output.getvalue().splitlines()[-1], 'swipenet level count: 3')
 
     def test_orphan_cleanup_preserves_active_and_recovery_snapshots(self):
         old = datetime.now(timezone.utc) - timedelta(days=30)
