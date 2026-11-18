@@ -9,14 +9,16 @@ The live-data command refuses to run on a personal computer.
 
 ### Manual player CSV export
 
-Open **Actions > Export player user-level CSV > Run workflow**, enter an exact
-username (for example, `Giant Joe`), and start the run. When it finishes, use
+Open **Actions > Export user-level CSV > Run workflow**, choose the export type,
+and start the run. **Player leaderboards** requires an exact username (for
+example, `Giant Joe`). **Empty 0th slots** needs no username. When it finishes, use
 the **Download CSV artifact** link in its summary, or download the artifact
-under **Artifacts**. Extract `player-user-levels.csv` from the download.
+under **Artifacts**. Extract `player-user-levels.csv` or `empty-0th-levels.csv`
+from the download, depending on the selected type.
 
 This separate, manual-only workflow reads the complete active R2 snapshot;
-it never fetches game boards, writes to R2, or publishes website changes.
-The CSV contains exactly two columns, `Level` and `Place`, one row per matching
+it never writes to R2 or publishes website changes. Player exports make no
+game-server requests. Their CSV contains exactly two columns, `Level` and `Place`, one row per matching
 user level, sorted 9th to 0th and then by ascending numeric level ID. Names are
 matched exactly, ignoring case and surrounding spaces; a repeated player on
 one level is counted once at their best row position. Scores never alter places.
@@ -27,6 +29,25 @@ Artifacts remain in the private repository for 30 days; only the CSV is uploaded
 The export reflects the saved data, including the usual daily recent-ID update
 and monthly full refresh. Its logs show the last daily and full update dates.
 An unfinished monthly candidate is not used in place of the active snapshot.
+
+The empty-0th export starts with successfully checked empty boards in that
+snapshot. Failed requests, pending IDs, campaign levels, and excluded IDs are
+omitted. Because an empty board alone cannot prove that a level exists, it
+checks actual downloadable level data using the same `getdata.php` endpoint
+as Scrape3. Only a complete map response confirms an existing published level;
+nonexistent IDs returning `%#00#` are omitted. Invalid/network/HTTP-error
+responses are retried; unresolved errors fail the run rather than silently
+publishing a partial list. Confirmed real levels then get a fresh leaderboard
+check, so levels completed since the snapshot are omitted too. This checks
+only saved empty candidates, not every user-level leaderboard. Older levels
+whose saved board is occupied are not considered empty candidates.
+
+These extra checks use at most 10 concurrent workers and 10 requests per
+second (or the repository's lower request-rate limit). Progress is logged every
+1000 checks. This manual export can take substantially longer than a player
+export; its timeout is 335 minutes. The CSV has one `Level` column, sorted by
+ascending level ID. GitHub still displays the optional username field in both
+modes; it is ignored for **Empty 0th slots**.
 
 ### Automatic and full updates
 

@@ -59,10 +59,13 @@ def required(name: str) -> str:
     return value
 
 
-def run(username: str, output: Path) -> int:
+def run(username: str, output: Path, export_type: str = 'player') -> int:
     if os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('Run this export in the private GitHub Actions repository; the cloud database stays off your computer.')
-    username = player_name(username)
+    if export_type not in ('player', 'empty-0ths'):
+        raise ValueError('Choose player or empty-0ths as the export type.')
+    if export_type == 'player':
+        username = player_name(username)
     repo = required('GITHUB_REPOSITORY')
     if repo != 'cfairNv2/nv2-leaderboard-updater':
         raise RuntimeError('Unexpected export repository.')
@@ -84,25 +87,39 @@ def run(username: str, output: Path) -> int:
     manifest = store.manifest()
     if not manifest.get('active'):
         raise RuntimeError('No complete active cloud snapshot is available yet.')
-    print('Reading the saved active Cloudflare snapshot; no game-server requests or website updates.')
-    print('Username:', json.dumps(username, ensure_ascii=False))
+    print('Reading the saved active Cloudflare snapshot; no website or cloud-data updates.')
+    if export_type == 'player':
+        print('Username:', json.dumps(username, ensure_ascii=False))
+    else:
+        print('Export: verify real published levels and fresh empty leaderboards, starting from saved empty candidates.')
     print('Last daily update:', manifest['state'].get('last_daily_date', 'unknown'))
     print('Last full update:', manifest['state'].get('last_full_completed_at', 'unknown'))
     with tempfile.TemporaryDirectory(prefix='nv2-player-export-') as directory:
         snapshot = Path(directory) / 'active.sqlite'
         store.download(manifest['active'], snapshot)
         with closing(sqlite3.connect(snapshot.resolve().as_uri() + '?mode=ro', uri=True)) as db:
-            count = export_player_csv(db, username, output)
-    print(f'Exported {count} levels, sorted from 9th place to 0th place: {output.name}', flush=True)
+            if export_type == 'player':
+                count = export_player_csv(db, username, output)
+            else:
+                from .empty_export import PublishedLevelVerifier, export_empty_csv
+                verifier = PublishedLevelVerifier(requests_per_second=min(10, float(os.environ.get('MAX_REQUESTS_PER_SECOND', '10'))), workers=10)
+                try:
+                    count = export_empty_csv(db, output, verifier)
+                finally:
+                    verifier.close()
+    order = '9th place to 0th place' if export_type == 'player' else 'ascending level ID'
+    print(f'Exported {count} levels, sorted by {order}: {output.name}', flush=True)
     return count
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Export one player\'s user-level boards from the private cloud baseline.')
+    parser = argparse.ArgumentParser(description='Export user-level IDs from the private cloud baseline.')
+    parser.add_argument('--export-type', choices=('player', 'empty-0ths'), default=os.environ.get('EXPORT_TYPE', 'player'))
     parser.add_argument('--username', default=os.environ.get('PLAYER_USERNAME', ''))
-    parser.add_argument('--output', type=Path, default=Path('output/player-user-levels.csv'))
+    parser.add_argument('--output', type=Path)
     args = parser.parse_args()
-    run(args.username, args.output)
+    output = args.output or Path('output/empty-0th-levels.csv' if args.export_type == 'empty-0ths' else 'output/player-user-levels.csv')
+    run(args.username, output, args.export_type)
 
 
 if __name__ == '__main__':
