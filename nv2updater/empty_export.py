@@ -36,9 +36,14 @@ class PublishedLevelVerifier(Game):
 
     def iter_empty_published(self, ids):
         def verify(level_id):
-            # Do not include a level completed since the saved snapshot. Only
-            # real maps need this additional leaderboard request.
-            return self.exists(level_id) and not self.board(level_id)
+            # A saved empty board is only a candidate. Do not include a level
+            # completed since the snapshot, or one whose live verification
+            # failed after retries; an uncertain result must never be exported.
+            try:
+                return self.exists(level_id) and not self.board(level_id)
+            except GameError as error:
+                print(f'Publication check failed for level {level_id}; omitting it: {error}', flush=True)
+                return False
         yield from self._parallel(ids, verify, limit=self.workers)
 
 
