@@ -1,18 +1,20 @@
 import csv
 import hashlib
 import io
+import json
 import shutil
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from nv2updater.database import connect, record_failure, replace_levels
 from nv2updater.empty_export import PublishedLevelVerifier, empty_level_candidates, export_empty_csv, level_data_exists
-from nv2updater.game import GameError, Level
+from nv2updater.empty_export_workflow import candidate_partition, merge_parts, plan_export
+from nv2updater.game import GameError, GamePause, Level
 from nv2updater.player_export import run
 from nv2updater.storage import Storage
 
@@ -74,6 +76,54 @@ class EmptyExportTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 export_empty_csv(self.db,self.output,verifier)
             self.assertFalse(self.output.exists())
+
+    def test_bad_live_responses_are_omitted_without_losing_verified_levels(self):
+        for level_id in range(1000, 1004):
+            self.add(level_id)
+        verifier = PublishedLevelVerifier(workers=1)
+        verifier.exists = Mock(side_effect=[GameError('Incomplete level data'), True, True, False])
+        verifier.board = Mock(side_effect=[GameError('Invalid leaderboard'), []])
+        try:
+            with redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(export_empty_csv(self.db, self.output, verifier), 1)
+        finally:
+            verifier.close()
+        self.assertEqual(self.output.read_text(encoding='utf-8-sig'), 'Level\n1002\n')
+        self.assertIn('2 candidate levels could not be verified', log.getvalue())
+
+    def test_prolonged_pause_stops_verification(self):
+        self.add(1000)
+        verifier = PublishedLevelVerifier(workers=1)
+        verifier.exists = Mock(side_effect=GamePause('Try again later'))
+        try:
+            with self.assertRaises(GamePause):
+                export_empty_csv(self.db, self.output, verifier)
+        finally:
+            verifier.close()
+        self.assertFalse(self.output.exists())
+
+    def test_plan_skips_occupied_levels_and_merge_requires_every_partition(self):
+        for level_id in (1000, 1002, 1003):
+            self.add(level_id)
+        self.add(1001, [['Player', 80]])
+        record_failure(self.db, 1004, GameError('offline'), NOW)
+        candidate_file = self.root / 'candidates.json'
+        with patch('nv2updater.empty_export_workflow.open_active_snapshot', return_value=nullcontext(self.db)), \
+                patch('nv2updater.empty_export_workflow.CANDIDATES_PER_SHARD', 2):
+            plan = plan_export(10, candidate_file)
+        candidates = json.loads(candidate_file.read_text(encoding='utf-8'))
+        self.assertEqual(candidates, [1000, 1002, 1003])
+        self.assertEqual((plan['total'], plan['occupied'], plan['parallelism'], plan['request_rate']),
+                         (5, 1, 2, 5))
+        self.assertEqual(candidate_partition(candidates, plan, 0), [1000, 1003])
+        self.assertEqual(candidate_partition(candidates, plan, 1), [1002])
+        with self.assertRaisesRegex(RuntimeError, 'Missing'):
+            merge_parts(plan, self.root, self.output)
+        for index, part in enumerate(({'checked': 2, 'matches': [1003], 'unverified': 1},
+                                      {'checked': 1, 'matches': [1002], 'unverified': 0})):
+            (self.root / f'shard-{index}.json').write_text(json.dumps(part), encoding='utf-8')
+        self.assertEqual(merge_parts(plan, self.root, self.output), (2, 1))
+        self.assertEqual(self.output.read_text(encoding='utf-8-sig'), 'Level\n1002\n1003\n')
 
     def test_pending_baseline_is_rejected(self):
         self.db.execute("INSERT INTO levels VALUES (1000,'','','','[]','')")

@@ -18,12 +18,50 @@ on:
 permissions:
   contents: read
 jobs:
-  export:
+  player:
+    if: inputs.export_type == 'Player leaderboards'
     runs-on: ubuntu-latest
-    timeout-minutes: 335
+    timeout-minutes: 15
     env:
       PLAYER_USERNAME: ${{ inputs.username }}
-      EXPORT_TYPE: ${{ inputs.export_type == 'Empty 0th slots' && 'empty-0ths' || 'player' }}
+      UPDATER_REPO_TOKEN: ${{ github.token }}
+      R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Export player levels from the saved cloud snapshot
+        run: python -u -m nv2updater.player_export --export-type player
+      - name: Upload player CSV
+        id: csv
+        uses: actions/upload-artifact@v7
+        with:
+          name: user-levels-${{ github.run_id }}
+          path: output/player-user-levels.csv
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: Add download link to run summary
+        env:
+          ARTIFACT_URL: ${{ steps.csv.outputs.artifact-url }}
+        run: |
+          printf '### User-level CSV\n\n[Download CSV artifact](%s)\n\nColumns Level and Place, sorted from 9th to 0th.\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  plan:
+    if: inputs.export_type == 'Empty 0th slots'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+    env:
       MAX_REQUESTS_PER_SECOND: ${{ vars.MAX_REQUESTS_PER_SECOND || '10' }}
       UPDATER_REPO_TOKEN: ${{ github.token }}
       R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
@@ -39,19 +77,89 @@ jobs:
           python-version: '3.13'
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - name: Export levels from the saved cloud snapshot
-        run: python -u -m nv2updater.player_export
-      - name: Upload CSV only
+      - name: Select empty candidates from the saved cloud snapshot
+        id: plan
+        run: python -u -m nv2updater.empty_export_workflow plan
+      - name: Save candidate IDs for the verification jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ fromJSON(steps.plan.outputs.plan).artifact_prefix }}-candidates
+          path: output/empty-export-input/candidates.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  verify:
+    needs: plan
+    name: Verify empty slots (part ${{ matrix.index }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 335
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.plan).parallelism }}
+      matrix:
+        index: ${{ fromJSON(needs.plan.outputs.plan).indices }}
+    env:
+      EMPTY_EXPORT_PLAN: ${{ needs.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ fromJSON(needs.plan.outputs.plan).artifact_prefix }}-candidates
+          path: output/empty-export-input
+      - name: Verify published levels and check fresh boards
+        env:
+          EXPORT_PART: ${{ matrix.index }}
+        run: python -u -m nv2updater.empty_export_workflow part "$EXPORT_PART"
+      - name: Save verification results
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ fromJSON(needs.plan.outputs.plan).artifact_prefix }}-shard-${{ matrix.index }}
+          path: output/empty-export-parts/shard-${{ matrix.index }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  combine:
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      EMPTY_EXPORT_PLAN: ${{ needs.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ fromJSON(needs.plan.outputs.plan).artifact_prefix }}-shard-*
+          path: output/empty-export-parts
+          merge-multiple: true
+      - name: Combine verification results into one CSV
+        run: python -u -m nv2updater.empty_export_workflow merge
+      - name: Upload empty-slot CSV
         id: csv
         uses: actions/upload-artifact@v7
         with:
           name: user-levels-${{ github.run_id }}
-          path: ${{ inputs.export_type == 'Empty 0th slots' && 'output/empty-0th-levels.csv' || 'output/player-user-levels.csv' }}
+          path: output/empty-0th-levels.csv
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
       - name: Add download link to run summary
         env:
           ARTIFACT_URL: ${{ steps.csv.outputs.artifact-url }}
-          EXPORT_DESCRIPTION: ${{ inputs.export_type == 'Empty 0th slots' && 'Level IDs with empty 0th slots, in ascending order.' || 'Columns Level and Place, sorted from 9th to 0th.' }}
         run: |
-          printf '### User-level CSV\n\n[Download CSV artifact](%s)\n\n%s\n\nReads the saved cloud data.\n' "$ARTIFACT_URL" "$EXPORT_DESCRIPTION" >> "$GITHUB_STEP_SUMMARY"
+          printf '\n[Download CSV artifact](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"

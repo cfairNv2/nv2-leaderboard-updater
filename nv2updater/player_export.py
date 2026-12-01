@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -59,13 +59,10 @@ def required(name: str) -> str:
     return value
 
 
-def run(username: str, output: Path, export_type: str = 'player') -> int:
+@contextmanager
+def open_active_snapshot():
     if os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('Run this export in the private GitHub Actions repository; the cloud database stays off your computer.')
-    if export_type not in ('player', 'empty-0ths'):
-        raise ValueError('Choose player or empty-0ths as the export type.')
-    if export_type == 'player':
-        username = player_name(username)
     repo = required('GITHUB_REPOSITORY')
     if repo != 'cfairNv2/nv2-leaderboard-updater':
         raise RuntimeError('Unexpected export repository.')
@@ -85,28 +82,35 @@ def run(username: str, output: Path, export_type: str = 'player') -> int:
         aws_access_key_id=required('R2_ACCESS_KEY_ID'), aws_secret_access_key=required('R2_SECRET_ACCESS_KEY'))
     store = Storage(client, required('R2_BUCKET'))
     manifest = store.manifest()
-    if not manifest.get('active'):
+    descriptor = manifest.get('active')
+    if not descriptor:
         raise RuntimeError('No complete active cloud snapshot is available yet.')
-    print('Reading the saved active Cloudflare snapshot; no website or cloud-data updates.')
-    if export_type == 'player':
-        print('Username:', json.dumps(username, ensure_ascii=False))
-    else:
-        print('Export: verify real published levels and fresh empty leaderboards, starting from saved empty candidates.')
     print('Last daily update:', manifest['state'].get('last_daily_date', 'unknown'))
     print('Last full update:', manifest['state'].get('last_full_completed_at', 'unknown'))
+    print('Reading the saved active Cloudflare snapshot; no website or cloud-data updates.')
     with tempfile.TemporaryDirectory(prefix='nv2-player-export-') as directory:
         snapshot = Path(directory) / 'active.sqlite'
-        store.download(manifest['active'], snapshot)
+        store.download(descriptor, snapshot)
         with closing(sqlite3.connect(snapshot.resolve().as_uri() + '?mode=ro', uri=True)) as db:
-            if export_type == 'player':
-                count = export_player_csv(db, username, output)
-            else:
-                from .empty_export import PublishedLevelVerifier, export_empty_csv
-                verifier = PublishedLevelVerifier(requests_per_second=min(10, float(os.environ.get('MAX_REQUESTS_PER_SECOND', '10'))), workers=10)
-                try:
-                    count = export_empty_csv(db, output, verifier)
-                finally:
-                    verifier.close()
+            yield db
+
+
+def run(username: str, output: Path, export_type: str = 'player') -> int:
+    if export_type not in ('player', 'empty-0ths'):
+        raise ValueError('Choose player or empty-0ths as the export type.')
+    if export_type == 'player':
+        username = player_name(username)
+    with open_active_snapshot() as db:
+        if export_type == 'player':
+            print('Username:', json.dumps(username, ensure_ascii=False))
+            count = export_player_csv(db, username, output)
+        else:
+            from .empty_export import PublishedLevelVerifier, export_empty_csv
+            verifier = PublishedLevelVerifier(requests_per_second=min(10, float(os.environ.get('MAX_REQUESTS_PER_SECOND', '10'))), workers=10)
+            try:
+                count = export_empty_csv(db, output, verifier)
+            finally:
+                verifier.close()
     order = '9th place to 0th place' if export_type == 'player' else 'ascending level ID'
     print(f'Exported {count} levels, sorted by {order}: {output.name}', flush=True)
     return count

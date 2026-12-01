@@ -4,7 +4,7 @@ import csv
 import re
 from pathlib import Path
 
-from .game import Game, GameError
+from .game import Game, GameError, GamePause
 
 
 def level_data_exists(text: str) -> bool:
@@ -36,14 +36,14 @@ class PublishedLevelVerifier(Game):
 
     def iter_empty_published(self, ids):
         def verify(level_id):
-            # A saved empty board is only a candidate. Do not include a level
-            # completed since the snapshot, or one whose live verification
-            # failed after retries; an uncertain result must never be exported.
+            # Do not include a level completed since the saved snapshot. Only
+            # real maps need this additional leaderboard request.
             try:
                 return self.exists(level_id) and not self.board(level_id)
+            except GamePause:
+                raise
             except GameError as error:
-                print(f'Publication check failed for level {level_id}; omitting it: {error}', flush=True)
-                return False
+                return error
         yield from self._parallel(ids, verify, limit=self.workers)
 
 
@@ -51,30 +51,52 @@ def empty_level_candidates(db):
     if db.execute("SELECT 1 FROM levels WHERE level_id>=1000 AND checked_at='' LIMIT 1").fetchone():
         raise RuntimeError('The saved baseline contains unfinished user levels; wait for the full update to finish.')
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    excluded = {r[0] for r in db.execute('SELECT level_id FROM excluded_levels')} if 'excluded_levels' in tables else set()
-    failed = {r[0] for r in db.execute('SELECT level_id FROM failures')} if 'failures' in tables else set()
-    return [row[0] for row in db.execute("SELECT level_id FROM levels WHERE level_id>=1000 AND entries='[]' ORDER BY level_id")
-            if row[0] not in excluded and row[0] not in failed]
+    filters = [
+        f'NOT EXISTS (SELECT 1 FROM {table} WHERE level_id = levels.level_id)'
+        for table in ('excluded_levels', 'failures') if table in tables
+    ]
+    query = "SELECT level_id FROM levels WHERE level_id>=1000 AND checked_at<>'' AND entries='[]'"
+    if filters:
+        query += ' AND ' + ' AND '.join(filters)
+    return [row[0] for row in db.execute(query + ' ORDER BY level_id')]
 
 
-def export_empty_csv(db, output: Path, verifier) -> int:
-    candidates = empty_level_candidates(db)
+def verify_empty_candidates(candidates, verifier):
     candidate_ids = set(candidates)
-    print(f'Checking publication for {len(candidates)} saved empty-board candidates; failed fetches and excluded IDs omitted.', flush=True)
+    print(f'Checking publication for {len(candidates):,} saved empty-board candidates.', flush=True)
     matches, checked = [], set()
-    for level_id, published in verifier.iter_empty_published(candidates):
+    unverified = 0
+    for level_id, result in verifier.iter_empty_published(candidates):
         if level_id not in candidate_ids or level_id in checked:
             raise RuntimeError('Unexpected or duplicate publication-check result.')
         checked.add(level_id)
-        if published:
+        if isinstance(result, GameError):
+            unverified += 1
+            if unverified <= 5:
+                print(f'Could not verify level {level_id}: {result}', flush=True)
+        elif result is True:
             matches.append(level_id)
         if len(checked) % 1000 == 0 or len(checked) == len(candidates):
-            print(f'Publication checks: {len(checked)}/{len(candidates)}; confirmed empty published levels: {len(matches)}.', flush=True)
+            print(f'Publication checks: {len(checked)}/{len(candidates)}; confirmed empty published levels: '
+                  f'{len(matches)}; unverified: {unverified}.', flush=True)
     if len(checked) != len(candidates):
         raise RuntimeError('Publication checks did not finish; refusing to export a partial list.')
+    if candidates and unverified == len(candidates):
+        raise RuntimeError('Every candidate failed live verification. Retry when the endpoints recover.')
+    return matches, unverified
+
+
+def write_empty_csv(matches, output: Path):
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.writer(stream, lineterminator='\n')
         writer.writerow(['Level'])
         writer.writerows((i,) for i in sorted(matches))
+
+
+def export_empty_csv(db, output: Path, verifier) -> int:
+    matches, unverified = verify_empty_candidates(empty_level_candidates(db), verifier)
+    if unverified:
+        print(f'::warning::{unverified:,} candidate levels could not be verified after retries and were omitted.')
+    write_empty_csv(matches, output)
     return len(matches)

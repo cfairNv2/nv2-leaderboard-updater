@@ -24,30 +24,31 @@ matched exactly, ignoring case and surrounding spaces; a repeated player on
 one level is counted once at their best row position. Scores never alter places.
 The normal excluded-level rule applies, but there is no minimum-board-count
 restriction on this export. A player with no matches gets a header-only CSV.
-Artifacts remain in the private repository for 30 days; only the CSV is uploaded.
+The final CSV remains in the private repository for 30 days.
 
 The export reflects the saved data, including the usual daily recent-ID update
 and monthly full refresh. Its logs show the last daily and full update dates.
 An unfinished monthly candidate is not used in place of the active snapshot.
 
-The empty-0th export starts with successfully checked empty boards in that
-snapshot. Failed requests, pending IDs, campaign levels, and excluded IDs are
-omitted. Because an empty board alone cannot prove that a level exists, it
-checks actual downloadable level data using the same `getdata.php` endpoint
-as Scrape3. Only a complete map response confirms an existing published level;
-nonexistent IDs returning `%#00#` are omitted. Invalid/network/HTTP-error
-responses are retried; unresolved errors fail the run rather than silently
-publishing a partial list. Confirmed real levels then get a fresh leaderboard
-check, so levels completed since the snapshot are omitted too. This checks
-only saved empty candidates, not every user-level leaderboard. Older levels
-whose saved board is occupied are not considered empty candidates.
+The empty-0th export queries the active SQLite snapshot once for successfully
+checked user levels whose saved boards are empty. It skips occupied boards,
+failed requests, campaign levels and excluded IDs before making live requests.
+An empty saved board can also represent an unpublished ID. The export checks
+downloadable level data using Scrape3's `getdata.php` endpoint, then rechecks
+the leaderboard for each confirmed map to skip levels played since the snapshot.
 
-These extra checks use at most 10 concurrent workers and 10 requests per
-second (or the repository's lower request-rate limit). Progress is logged every
-1000 checks. This manual export can take substantially longer than a player
-export; its timeout is 335 minutes. The CSV has one `Level` column, sorted by
-ascending level ID. GitHub still displays the optional username field in both
-modes; it is ignored for **Empty 0th slots**.
+GitHub splits the candidate IDs into jobs of at most 5,000. Up to four run at
+a time, with up to 10 workers and 10 requests per second per job. Their combined
+request rate stays within `MAX_REQUESTS_PER_SECOND` (10 by default for export).
+Each verification job has a 335-minute timeout. The final job waits for every
+part and writes one `Level` column in ascending ID order. Use **Re-run failed
+jobs** within seven days to retry a failed part while retaining completed parts.
+
+Individual lookup errors are retried, then counted as unverified and omitted.
+The Actions summary reports saved occupied boards skipped, candidates checked,
+confirmed empty slots, and omissions due to verification errors. Candidate
+IDs and intermediate results expire after seven days. The username field is
+ignored for **Empty 0th slots**.
 
 ### Automatic and full updates
 
@@ -189,7 +190,9 @@ switch. A monthly cleanup removes unreferenced uploads older than seven days,
 while preserving every snapshot referenced by the current/recovery manifests.
 An individual compressed snapshot is capped at 512 MiB before upload.
 Actions caches are used for Python packages, not as durable game data.
-No game-data artifacts are uploaded to GitHub Actions.
+The updater does not upload game-data artifacts to GitHub Actions. The manual
+export uploads its CSV and temporary files containing candidate IDs and check
+results. The private SQLite snapshot stays off Actions artifacts.
 
 R2 Standard free allowances cover storage and both operation categories
 together. A game-server HTTP request is not an R2 operation. Measure private

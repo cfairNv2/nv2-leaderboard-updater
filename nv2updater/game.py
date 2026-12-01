@@ -13,6 +13,10 @@ class GameError(RuntimeError):
     pass
 
 
+class GamePause(GameError):
+    """The server asked clients to pause for longer than this job can retry."""
+
+
 @dataclass(frozen=True)
 class Level:
     id: int
@@ -97,7 +101,7 @@ class Game:
             except ValueError:
                 pass
             if delay > 120:
-                raise GameError('The game server requested a prolonged pause; the scan will resume on a later run.')
+                raise GamePause('The game server requested a prolonged pause. Try the scan again later.')
             with self._lock:
                 self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
                 self.stats['rateLimits'] += response.status_code == 429
