@@ -1,0 +1,45 @@
+name: Count rows in the live R2 leaderboard snapshot
+on:
+  push:
+    branches: [codex/check-empty-export-snapshot]
+    paths: [.github/workflows/check-live-empty-export.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MAX_REQUESTS_PER_SECOND: ${{ vars.MAX_REQUESTS_PER_SECOND || '10' }}
+      UPDATER_REPO_TOKEN: ${{ github.token }}
+      R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Count saved user-level rows and candidate groups
+        run: |
+          python -u - <<'PY'
+          from nv2updater.empty_export import empty_level_candidates
+          from nv2updater.player_export import open_active_snapshot
+
+          with open_active_snapshot() as db:
+              candidates = len(empty_level_candidates(db))
+              total, occupied = db.execute("""
+                  SELECT COUNT(*), COUNT(CASE WHEN entries <> '[]' THEN 1 END)
+                  FROM levels WHERE level_id >= 1000
+              """).fetchone()
+              excluded = db.execute("SELECT COUNT(*) FROM excluded_levels").fetchone()[0]
+              failures = db.execute("SELECT COUNT(*) FROM failures WHERE level_id >= 1000").fetchone()[0]
+          print(f"Live R2 snapshot: {total:,} saved user-level rows, {occupied:,} occupied, "
+                f"{candidates:,} eligible empty candidates, {excluded:,} excluded IDs, "
+                f"{failures:,} user-level failure records.")
+          PY
