@@ -1,13 +1,16 @@
-# Private Nv2 data updater
+# Nv2 data updater
 
-This repository must remain **private**. It is separate from the public GitHub
-Pages site. It runs on GitHub-hosted Linux machines and keeps the full per-level
-baseline in a private Cloudflare R2 Standard-storage bucket. Excel is not used.
-The live-data command refuses to run on a personal computer.
+**Update leaderboard data** runs on GitHub-hosted Linux runners in
+`cfairNv2/nv2-leaderboard-updater` with either public or private visibility.
+It keeps the full per-level baseline in a private Cloudflare R2 Standard-storage
+bucket and publishes static outputs to a separate GitHub Pages repository.
 
 ## Operation
 
 ### Manual player CSV export
+
+This workflow requires a private repository because it stores CSVs and
+intermediate results as GitHub Actions artifacts.
 
 Open **Actions > Export user-level CSV > Run workflow**, choose the export type,
 and start the run. **Player leaderboards** requires an exact username (for
@@ -123,9 +126,9 @@ in-progress cloud snapshots are cleaned before an update, and all public
 aggregates are rebuilt from the remaining levels. Daily/monthly scans skip
 known excluded IDs; those IDs still count as handled when validating a scan
 and determining how far discovery has reached.
-Data-update logs end with `swipenet level count: N`, the total number of unique
-excluded level IDs across the active baseline and any in-progress full scan.
-This count is private and is never added to the website's static outputs.
+On a private repository, data-update logs end with `swipenet level count: N`,
+the total number of unique excluded IDs across the active baseline and any
+in-progress full scan.
 
 All public UL profiles and their lists require at least 10 total UL boards.
 The existing frontend automatically excludes these omitted profiles from
@@ -148,7 +151,7 @@ is verified before the daily run is recorded as successful.
 1. In Cloudflare R2 create a **Standard** bucket named `nv2-leaderboard-state`.
    Keep public access, r2.dev, and custom public domains disabled.
 2. Create an R2 S3 credential with **Object Read & Write**, scoped only to that
-   bucket. Enter credentials directly in this private repository's Actions
+   bucket. Enter credentials directly in the updater repository's Actions
    secrets. Never put them in source or chat.
 3. For publication, the preferred option is a GitHub App installed **only** on
    `cfairNv2/nv2-metanet-records`, with repository **Contents: Read and write**
@@ -208,6 +211,7 @@ starts check the last successful date rather than assuming the earlier start ran
 Tests use synthetic data and temporary files; they never fetch the game server
 or use a live storage bucket or publishing token.
 
-The optional `scripts/configure_app_secret.py` setup helper uses
-`setup-requirements.txt`. It encrypts a newly downloaded App key for the private
-repository without displaying it or uploading the local GitHub login credential.
+On a private repository, the optional `scripts/configure_app_secret.py` helper
+uses `setup-requirements.txt` and encrypts a newly downloaded App key for
+GitHub Actions. For a public repository, enter the App key in Actions secrets
+and the App ID in Actions variables.

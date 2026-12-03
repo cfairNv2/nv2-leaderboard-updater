@@ -41,7 +41,7 @@ def required(name):
 
 def run(mode, max_minutes):
     if os.environ.get('GITHUB_ACTIONS') != 'true':
-        raise RuntimeError('Run this updater in its private GitHub Actions repository. Live data is not stored on your computer.')
+        raise RuntimeError('Run this updater in GitHub Actions for cfairNv2/nv2-leaderboard-updater.')
     requested_upper = os.environ.get('FULL_UPPER_BOUND', '').strip()
     upper_override = int(requested_upper) if requested_upper else None
     if upper_override is not None and (mode != 'full' or not 1000 <= upper_override <= 999999):
@@ -50,13 +50,17 @@ def run(mode, max_minutes):
     from botocore.config import Config
     import requests
     from urllib.parse import urlparse
-    private_repo = required('GITHUB_REPOSITORY')
-    if private_repo != 'cfairNv2/nv2-leaderboard-updater':
+    repo = required('GITHUB_REPOSITORY')
+    if repo != 'cfairNv2/nv2-leaderboard-updater':
         raise RuntimeError('Unexpected updater repository.')
-    response = requests.get('https://api.github.com/repos/' + private_repo,
+    response = requests.get('https://api.github.com/repos/' + repo,
         headers={'Authorization': 'Bearer ' + required('UPDATER_REPO_TOKEN'), 'Accept': 'application/vnd.github+json'}, timeout=30)
-    if not response.ok or response.json().get('private') is not True:
-        raise RuntimeError('Refusing to run outside a verified private repository.')
+    if not response.ok:
+        raise RuntimeError('Could not verify the updater repository with GitHub.')
+    repository = response.json()
+    if repository.get('id') != 1447703214:
+        raise RuntimeError('Unexpected updater repository.')
+    repository_is_private = repository.get('private') is True
     endpoint = required('R2_ENDPOINT')
     parsed_endpoint = urlparse(endpoint)
     if parsed_endpoint.scheme != 'https' or not (parsed_endpoint.hostname or '').endswith('.r2.cloudflarestorage.com'):
@@ -80,7 +84,7 @@ def run(mode, max_minutes):
         try:
             game.board(1)
             game.board(1000)
-            print('Preflight passed: private repository, storage, site access, and direct leaderboard requests.')
+            print('Preflight passed: updater repository, storage, site access, and direct leaderboard requests.')
         finally:
             game.close()
         return
@@ -193,13 +197,16 @@ def run(mode, max_minutes):
                 save(full_changed=True)
             raise
         finally:
-            excluded_count = len(set().union(*(excluded_ids(db) for db in (active, full) if db is not None)))
+            excluded_count = None
+            if repository_is_private:
+                excluded_count = len(set().union(*(excluded_ids(db) for db in (active, full) if db is not None)))
             if active:
                 active.close()
             if full:
                 full.close()
             game.close()
-            print(f'swipenet level count: {excluded_count}', flush=True)
+            if excluded_count is not None:
+                print(f'swipenet level count: {excluded_count}', flush=True)
 
 
 def main():

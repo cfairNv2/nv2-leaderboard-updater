@@ -29,23 +29,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   update:
-    if: github.event_name == 'workflow_dispatch' || vars.UPDATER_ENABLED == 'true'
+    if: >-
+      github.repository_id == '1447703214' &&
+      (github.event_name == 'workflow_dispatch' || vars.UPDATER_ENABLED == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 335
-    env:
-      MODE: ${{ inputs.mode || (github.event.schedule == '0 9 1 * *' && 'full' || 'auto') }}
-      FULL_UPPER_BOUND: ${{ inputs.full_upper_bound }}
-      UPDATER_REPO_TOKEN: ${{ github.token }}
-      R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
-      R2_BUCKET: ${{ vars.R2_BUCKET }}
-      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      SITE_REPOSITORY: cfairNv2/nv2-metanet-records
-      SITE_APP_ID: ${{ vars.SITE_APP_ID }}
-      SITE_APP_PRIVATE_KEY: ${{ secrets.SITE_APP_PRIVATE_KEY }}
-      SITE_PUBLISH_TOKEN: ${{ secrets.SITE_PUBLISH_TOKEN }}
-      MAX_REQUESTS_PER_SECOND: ${{ vars.MAX_REQUESTS_PER_SECOND || '50' }}
-      NETWORK_WORKERS: ${{ vars.NETWORK_WORKERS || '50' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -56,4 +44,18 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - name: Refresh private data and publish static outputs
+        env:
+          MODE: ${{ inputs.mode || (github.event.schedule == '0 9 1 * *' && 'full' || 'auto') }}
+          FULL_UPPER_BOUND: ${{ inputs.full_upper_bound }}
+          UPDATER_REPO_TOKEN: ${{ github.token }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SITE_REPOSITORY: cfairNv2/nv2-metanet-records
+          SITE_APP_ID: ${{ vars.SITE_APP_ID }}
+          SITE_APP_PRIVATE_KEY: ${{ secrets.SITE_APP_PRIVATE_KEY }}
+          SITE_PUBLISH_TOKEN: ${{ secrets.SITE_PUBLISH_TOKEN }}
+          MAX_REQUESTS_PER_SECOND: ${{ vars.MAX_REQUESTS_PER_SECOND || '50' }}
+          NETWORK_WORKERS: ${{ vars.NETWORK_WORKERS || '50' }}
         run: python -u -m nv2updater --mode "$MODE" --max-minutes 270

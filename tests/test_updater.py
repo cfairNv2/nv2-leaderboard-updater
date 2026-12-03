@@ -481,20 +481,48 @@ class StorageAndPublicationTests(unittest.TestCase):
                    'UPDATER_REPO_TOKEN':'synthetic','R2_ENDPOINT':'https://synthetic.r2.cloudflarestorage.com',
                    'R2_BUCKET':'synthetic','R2_ACCESS_KEY_ID':'synthetic','R2_SECRET_ACCESS_KEY':'synthetic',
                    'SITE_REPOSITORY':'cfairNv2/nv2-metanet-records','SITE_PUBLISH_TOKEN':'synthetic'}
-            output = io.StringIO()
-            with redirect_stdout(output), patch.dict('os.environ', env, clear=True), patch('requests.get', return_value=Mock(ok=True, json=lambda:{'private':True})), \
-                    patch('boto3.client'), patch('nv2updater.runner.Storage', return_value=store), \
-                    patch('nv2updater.runner.Publisher', return_value=publisher), patch('nv2updater.runner.Game', return_value=game), \
-                    patch('nv2updater.runner.utc_now', return_value=NOW):
-                run('publish',270)
-            publisher.publish.assert_called_once()
-            game.board.assert_not_called()
-            game.iter_boards.assert_not_called()
-            self.assertEqual(store.save.call_args.args[1]['last_daily_date'],'2026-11-01')
-            self.assertEqual(store.save.call_args.args[1]['last_published_commit'],'verified-commit')
-            # Count unique excluded levels across both snapshots, once at the end.
-            self.assertEqual(output.getvalue().splitlines().count('swipenet level count: 3'), 1)
-            self.assertEqual(output.getvalue().splitlines()[-1], 'swipenet level count: 3')
+            for private in (False, True):
+                with self.subTest(private=private):
+                    publisher.publish.reset_mock()
+                    output = io.StringIO()
+                    repository = Mock(ok=True, json=lambda: {'id': 1447703214, 'private': private})
+                    with (
+                        redirect_stdout(output),
+                        patch.dict('os.environ', env, clear=True),
+                        patch('requests.get', return_value=repository),
+                        patch('boto3.client'),
+                        patch('nv2updater.runner.Storage', return_value=store),
+                        patch('nv2updater.runner.Publisher', return_value=publisher),
+                        patch('nv2updater.runner.Game', return_value=game),
+                        patch('nv2updater.runner.utc_now', return_value=NOW),
+                    ):
+                        run('publish', 270)
+                    publisher.publish.assert_called_once()
+                    game.board.assert_not_called()
+                    game.iter_boards.assert_not_called()
+                    self.assertEqual(store.save.call_args.args[1]['last_daily_date'], '2026-11-01')
+                    self.assertEqual(store.save.call_args.args[1]['last_published_commit'], 'verified-commit')
+                    lines = output.getvalue().splitlines()
+                    count_line = 'swipenet level count: 3'
+                    if private:
+                        self.assertEqual(lines.count(count_line), 1)
+                        self.assertEqual(lines[-1], count_line)
+                    else:
+                        self.assertFalse(any(line.startswith('swipenet level count:') for line in lines))
+
+    def test_repository_verification_fails_before_accessing_storage(self):
+        env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'cfairNv2/nv2-leaderboard-updater',
+               'UPDATER_REPO_TOKEN': 'synthetic'}
+        cases = [
+            (Mock(ok=False), 'Could not verify the updater repository'),
+            (Mock(ok=True, json=lambda: {'id': 1, 'private': True}), 'Unexpected updater repository'),
+        ]
+        for response, error in cases:
+            with self.subTest(error=error), patch.dict('os.environ', env, clear=True), \
+                    patch('requests.get', return_value=response), patch('boto3.client') as storage:
+                with self.assertRaisesRegex(RuntimeError, error):
+                    run('preflight', 270)
+                storage.assert_not_called()
 
     def test_orphan_cleanup_preserves_active_and_recovery_snapshots(self):
         old = datetime.now(timezone.utc) - timedelta(days=30)
